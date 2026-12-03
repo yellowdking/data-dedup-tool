@@ -977,3 +977,29 @@ class TestFastWordExportAndReports:
         exact_txt = tmp_path / "exact_missing.txt"
         export_codes_txt(["Alpha Line", "Beta Line"], exact_txt, unique=True, sort_codes=False, uppercase=False)
         assert exact_txt.read_text(encoding="utf-8").splitlines() == ["Alpha Line", "Beta Line"]
+
+    def test_v21_surrogates_whitespace_formulas_and_word_63_col_limit(self, tmp_path: Path) -> None:
+        # 1. Leading whitespace/newlines before formula triggers are neutralized
+        for payload in ("  =1+1", "\n=1+1", " \t+CMD", "  @SUM(1,2)", "\t123"):
+            assert neutralize_formula_text(payload).startswith("'")
+            assert str(_sanitize_csv_value(payload)).startswith("'")
+
+        # 2. Unpaired UTF-16 surrogates never raise UnicodeEncodeError across formats
+        tbl_sur = DataTable(
+            table_id="s1",
+            name="sur\ud800tbl",
+            headers=["编码", "内容\ud800"],
+            rows=[["ABC-001", "bad\ud800char\udfff"]],
+        )
+        export_table_excel(tbl_sur, tmp_path / "sur.xlsx")
+        export_table_csv(tbl_sur, tmp_path / "sur.csv")
+        export_table_word(tbl_sur, tmp_path / "sur.docx")
+        export_table_txt(tbl_sur, tmp_path / "sur.txt")
+        assert "\ufffd" in (tmp_path / "sur.txt").read_text(encoding="utf-8")
+
+        # 3. Word 63-column boundary
+        tbl_63 = DataTable(table_id="w63", name="W63", headers=[f"C{i}" for i in range(63)], rows=[["1"] * 63])
+        export_table_word(tbl_63, tmp_path / "ok63.docx")
+        tbl_64 = DataTable(table_id="w64", name="W64", headers=[f"C{i}" for i in range(64)], rows=[["1"] * 64])
+        with pytest.raises(ExportError, match="63"):
+            export_table_word(tbl_64, tmp_path / "bad64.docx")
