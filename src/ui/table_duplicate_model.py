@@ -6,7 +6,7 @@ Re-exported from ``src.ui.table_models`` for backward-friendly single-module imp
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Iterable, Optional, Sequence
+from typing import Any, Callable, Iterable, Optional, Sequence
 
 from PySide6.QtCore import QAbstractTableModel, QModelIndex, Qt, Signal
 from PySide6.QtGui import QFont
@@ -31,7 +31,6 @@ except ImportError:
 ROLE_GROUP_COLLAPSED: int = int(Qt.ItemDataRole.UserRole) + 44
 
 DUPLICATE_COLUMN_SPECS: list[ColumnSpec] = [
-    # 7 zero-noise default visible columns
     ColumnSpec("check", "选", default_width=40, default_visible=True, min_width=36, sortable=False),
     ColumnSpec("code", "标准编码", default_width=148, default_visible=True, min_width=100, lock_visible=True),
     ColumnSpec("dup_count", "重复数", default_width=76, default_visible=True, min_width=60),
@@ -39,7 +38,6 @@ DUPLICATE_COLUMN_SPECS: list[ColumnSpec] = [
     ColumnSpec("source", "来源", default_width=160, default_visible=True, min_width=90),
     ColumnSpec("file_size", "大小", default_width=96, default_visible=True, min_width=72),
     ColumnSpec("created_at", "入库时间", default_width=148, default_visible=True, min_width=110),
-    # 7 hidden advanced columns (1 right-click away on table header)
     ColumnSpec("status", "状态", default_width=86, default_visible=False, min_width=68, category="advanced"),
     ColumnSpec("dup_type", "类型", default_width=94, default_visible=False, min_width=76, category="advanced"),
     ColumnSpec("tags", "版本标签", default_width=115, default_visible=False, min_width=72, category="advanced"),
@@ -155,8 +153,8 @@ def build_duplicate_table_model_class(theme_mixin: type, mono_font_factory: Any)
                 self._checked_ids.clear()
 
             self._collapsed_groups &= valid_codes
-            self._rebuild_rows()
-            self.checked_changed.emit(len(self._checked_ids))
+            self._rebuild_rows(reset=True)
+            self.checked_changed.emit(self.checked_count(visible_only=True))
 
         def view_mode(self) -> str:
             return self._view_mode
@@ -179,6 +177,7 @@ def build_duplicate_table_model_class(theme_mixin: type, mono_font_factory: Any)
                 return
             self._search_query = cleaned
             self._rebuild_rows()
+            self.checked_changed.emit(self.checked_count(visible_only=True))
 
         def is_group_collapsed(self, canonical_code: str) -> bool:
             return canonical_code in self._collapsed_groups
@@ -219,17 +218,32 @@ def build_duplicate_table_model_class(theme_mixin: type, mono_font_factory: Any)
                 self._rebuild_rows()
 
         # ------------------------------------------------------------------
-        # Persistent checkmarks & cleanup helpers
+        # Persistent checkmarks & visible-scoped cleanup helpers
         # ------------------------------------------------------------------
 
-        def checked_ids(self) -> list[int]:
-            return [rid for rid in self._record_map if rid in self._checked_ids]
+        def get_checked_record_ids(self, visible_only: bool = True) -> list[int]:
+            """Return checked record IDs; by default restricted to active search filter."""
+            if not visible_only:
+                return [rid for rid in self._record_map if rid in self._checked_ids]
+            visible: list[int] = []
+            seen: set[int] = set()
+            for grp in self._filtered_groups():
+                for rec in grp.records:
+                    if rec.id is not None and rec.id in self._checked_ids and rec.id not in seen:
+                        seen.add(rec.id)
+                        visible.append(rec.id)
+            return visible
+
+        def checked_ids(self, visible_only: bool = True) -> list[int]:
+            return self.get_checked_record_ids(visible_only=visible_only)
 
         def checked_id_set(self) -> set[int]:
             return set(self._checked_ids)
 
-        def checked_count(self) -> int:
-            return len(self._checked_ids)
+        def checked_count(self, visible_only: bool = True) -> int:
+            if not visible_only or not self._search_query:
+                return len(self._checked_ids)
+            return len(self.get_checked_record_ids(visible_only=True))
 
         def is_record_checked(self, record_id: int) -> bool:
             return record_id in self._checked_ids
@@ -247,16 +261,49 @@ def build_duplicate_table_model_class(theme_mixin: type, mono_font_factory: Any)
                         ROLE_BADGE,
                     ],
                 )
-            self.checked_changed.emit(len(self._checked_ids))
+            self.checked_changed.emit(self.checked_count(visible_only=True))
 
         def set_checked_ids(self, record_ids: Iterable[int]) -> None:
             self._checked_ids = {int(rid) for rid in record_ids if int(rid) in self._record_map}
             self._emit_check_refresh()
 
-        def clear_checks(self) -> None:
-            if not self._checked_ids:
-                return
-            self._checked_ids.clear()
+        def set_visible_checked_ids(self, record_ids: Iterable[int]) -> None:
+            """Replace checkmarks only within currently visible groups, preserving hidden ones."""
+            vis_set = set(self.visible_record_ids())
+            self._checked_ids.difference_update(vis_set)
+            self._checked_ids.update(int(rid) for rid in record_ids if int(rid) in vis_set)
+            self._emit_check_refresh()
+
+        def check_all(self, visible_only: bool = True) -> int:
+            """Check all records in visible groups (or entire model when visible_only=False)."""
+            target_ids = self.visible_record_ids() if visible_only else list(self._record_map.keys())
+            if target_ids:
+                self._checked_ids.update(target_ids)
+                self._emit_check_refresh()
+            return self.checked_count(visible_only=visible_only)
+
+        def invert_checks(self, visible_only: bool = True) -> int:
+            """Invert check state for visible records without touching hidden groups."""
+            target_ids = self.visible_record_ids() if visible_only else list(self._record_map.keys())
+            if target_ids:
+                for rid in target_ids:
+                    if rid in self._checked_ids:
+                        self._checked_ids.discard(rid)
+                    else:
+                        self._checked_ids.add(rid)
+                self._emit_check_refresh()
+            return self.checked_count(visible_only=visible_only)
+
+        def clear_checks(self, visible_only: bool = False) -> None:
+            if visible_only and self._search_query:
+                vis_set = set(self.visible_record_ids())
+                if not (self._checked_ids & vis_set):
+                    return
+                self._checked_ids.difference_update(vis_set)
+            else:
+                if not self._checked_ids:
+                    return
+                self._checked_ids.clear()
             self._emit_check_refresh()
 
         def set_record_checked(self, record_id: int, checked: bool) -> bool:
@@ -283,14 +330,14 @@ def build_duplicate_table_model_class(theme_mixin: type, mono_font_factory: Any)
                         seen.add(rid)
                         target_ids.append(rid)
             if not target_ids:
-                return len(self._checked_ids)
+                return self.checked_count(visible_only=True)
 
             if any(rid not in self._checked_ids for rid in target_ids):
                 self._checked_ids.update(target_ids)
             else:
                 self._checked_ids.difference_update(target_ids)
             self._emit_check_refresh()
-            return len(self._checked_ids)
+            return self.checked_count(visible_only=True)
 
         def check_all_except_one(self, record_id: int) -> int:
             """Keep ``record_id`` unchecked and check every sibling copy in its group."""
@@ -306,10 +353,11 @@ def build_duplicate_table_model_class(theme_mixin: type, mono_font_factory: Any)
             self._emit_check_refresh()
             return checked_siblings
 
-        def fully_checked_groups(self) -> list[str]:
+        def fully_checked_groups(self, visible_only: bool = True) -> list[str]:
             """Return canonical codes where EVERY record in the group is checked."""
+            target_groups = self._filtered_groups() if visible_only else self._groups
             fully_checked: list[str] = []
-            for grp in self._groups:
+            for grp in target_groups:
                 valid_ids = [r.id for r in grp.records if r.id is not None]
                 if valid_ids and all(rid in self._checked_ids for rid in valid_ids):
                     fully_checked.append(grp.canonical_code)
@@ -321,6 +369,19 @@ def build_duplicate_table_model_class(theme_mixin: type, mono_font_factory: Any)
 
         def groups(self) -> list[DuplicateGroup]:
             return list(self._groups)
+
+        def visible_groups(self) -> list[DuplicateGroup]:
+            return self._filtered_groups()
+
+        def visible_record_ids(self) -> list[int]:
+            ids: list[int] = []
+            seen: set[int] = set()
+            for grp in self._filtered_groups():
+                for rec in grp.records:
+                    if rec.id is not None and rec.id not in seen:
+                        seen.add(rec.id)
+                        ids.append(rec.id)
+            return ids
 
         def total_group_count(self) -> int:
             return len(self._groups)
@@ -364,26 +425,64 @@ def build_duplicate_table_model_class(theme_mixin: type, mono_font_factory: Any)
                 if all(t in self._group_haystacks.get(grp.canonical_code, "") for t in terms)
             ]
 
+        def _get_record_sort_key_fn(
+            self, col: int
+        ) -> Callable[[tuple[DuplicateGroup, DataRecord]], Any]:
+            if col == self.COL_CODE:
+                return lambda p: ((p[1].canonical_code or "").lower(), p[1].id or 0)
+            if col == self.COL_DUP_COUNT:
+                return lambda p: (p[0].count, (p[1].canonical_code or "").lower(), p[1].id or 0)
+            if col == self.COL_FILE_NAME:
+                return lambda p: (
+                    (p[1].file_name or p[1].raw_text or "").lower(),
+                    (p[1].canonical_code or "").lower(),
+                    p[1].id or 0,
+                )
+            if col == self.COL_SOURCE:
+                return lambda p: (
+                    (p[1].source_name or p[1].source_type or "").lower(),
+                    (p[1].canonical_code or "").lower(),
+                    p[1].id or 0,
+                )
+            if col == self.COL_FILE_SIZE:
+                return lambda p: (
+                    int(p[1].file_size or 0),
+                    (p[1].canonical_code or "").lower(),
+                    p[1].id or 0,
+                )
+            if col == self.COL_CREATED_AT:
+                return lambda p: (p[1].created_at or "", (p[1].canonical_code or "").lower(), p[1].id or 0)
+            if col == self.COL_STATUS:
+                checked = self._checked_ids
+                return lambda p: (
+                    1 if p[1].id in checked else 0,
+                    (p[1].canonical_code or "").lower(),
+                    p[1].id or 0,
+                )
+            if col == self.COL_DUP_TYPE:
+                return lambda p: (
+                    1 if p[0].is_possible_multipart else 0,
+                    (p[1].canonical_code or "").lower(),
+                    p[1].id or 0,
+                )
+            if col == self.COL_TAGS:
+                return lambda p: (p[1].tag_score, p[1].tags_str.lower(), p[1].id or 0)
+            if col == self.COL_PART:
+                return lambda p: ((p[1].part or "").lower(), (p[1].canonical_code or "").lower(), p[1].id or 0)
+            if col == self.COL_PREFIX:
+                return lambda p: ((p[1].prefix or "").lower(), (p[1].canonical_code or "").lower(), p[1].id or 0)
+            if col == self.COL_RULE:
+                return lambda p: (
+                    (p[1].matched_rule or "").lower(),
+                    (p[1].canonical_code or "").lower(),
+                    p[1].id or 0,
+                )
+            if col == self.COL_RECORD_ID:
+                return lambda p: (p[1].id or 0,)
+            return lambda p: ((p[1].canonical_code or "").lower(), p[1].id or 0)
+
         def _record_sort_key(self, pair: tuple[DuplicateGroup, DataRecord], col: int) -> Any:
-            grp, rec = pair
-            code_l = (rec.canonical_code or "").lower()
-            rid = rec.id or 0
-            keys: dict[int, Any] = {
-                self.COL_CODE: (code_l, rid),
-                self.COL_DUP_COUNT: (grp.count, code_l, rid),
-                self.COL_FILE_NAME: ((rec.file_name or rec.raw_text or "").lower(), code_l, rid),
-                self.COL_SOURCE: ((rec.source_name or rec.source_type or "").lower(), code_l, rid),
-                self.COL_FILE_SIZE: (int(rec.file_size or 0), code_l, rid),
-                self.COL_CREATED_AT: (rec.created_at or "", code_l, rid),
-                self.COL_STATUS: (1 if rec.id in self._checked_ids else 0, code_l, rid),
-                self.COL_DUP_TYPE: (1 if grp.is_possible_multipart else 0, code_l, rid),
-                self.COL_TAGS: (rec.tag_score, rec.tags_str.lower(), rid),
-                self.COL_PART: ((rec.part or "").lower(), code_l, rid),
-                self.COL_PREFIX: ((rec.prefix or "").lower(), code_l, rid),
-                self.COL_RULE: ((rec.matched_rule or "").lower(), code_l, rid),
-                self.COL_RECORD_ID: (rid,),
-            }
-            return keys.get(col, (code_l, rid))
+            return self._get_record_sort_key_fn(col)(pair)
 
         def _group_sort_key(self, grp: DuplicateGroup, col: int) -> Any:
             code_l = (grp.canonical_code or "").lower()
@@ -414,11 +513,20 @@ def build_duplicate_table_model_class(theme_mixin: type, mono_font_factory: Any)
                 return (min((r.id or 0 for r in recs), default=0),)
             return (code_l,)
 
-        def _rebuild_rows(self) -> None:
+        @staticmethod
+        def _row_identity(row_obj: _DupDisplayRow) -> tuple[bool, str, Optional[int]]:
+            return (
+                row_obj.is_group,
+                row_obj.group.canonical_code,
+                None if row_obj.record is None else row_obj.record.id,
+            )
+
+        def _rebuild_rows(self, *, reset: bool = False) -> None:
             groups = self._filtered_groups()
             self._visible_group_count = len(groups)
             reverse = self._sort_order == Qt.SortOrder.DescendingOrder
             new_rows: list[_DupDisplayRow] = []
+            rec_key_fn = self._get_record_sort_key_fn(self._sort_col) if self._sort_col > 0 else None
 
             if self._view_mode == "grouped":
                 if self._sort_col > 0:
@@ -432,11 +540,8 @@ def build_duplicate_table_model_class(theme_mixin: type, mono_font_factory: Any)
                     )
                     if grp.canonical_code not in self._collapsed_groups:
                         recs = [r for r in grp.records if r.id is not None]
-                        if self._sort_col > 0:
-                            recs.sort(
-                                key=lambda r: self._record_sort_key((grp, r), self._sort_col),
-                                reverse=reverse,
-                            )
+                        if rec_key_fn is not None:
+                            recs.sort(key=lambda r, g=grp: rec_key_fn((g, r)), reverse=reverse)
                         for rec in recs:
                             new_rows.append(_DupDisplayRow(False, grp, rec, g_idx, False))
             else:
@@ -446,11 +551,8 @@ def build_duplicate_table_model_class(theme_mixin: type, mono_font_factory: Any)
                     for rec in grp.records
                     if rec.id is not None
                 ]
-                if self._sort_col > 0:
-                    pairs.sort(
-                        key=lambda pair: self._record_sort_key(pair, self._sort_col),
-                        reverse=reverse,
-                    )
+                if rec_key_fn is not None:
+                    pairs.sort(key=rec_key_fn, reverse=reverse)
                 band = -1
                 prev_code: Optional[str] = None
                 for idx, (grp, rec) in enumerate(pairs):
@@ -462,9 +564,31 @@ def build_duplicate_table_model_class(theme_mixin: type, mono_font_factory: Any)
                         _DupDisplayRow(False, grp, rec, band, is_group_start=(is_new_group and idx > 0))
                     )
 
-            self.beginResetModel()
-            self._rows = new_rows
-            self.endResetModel()
+            if reset:
+                self.beginResetModel()
+                self._rows = new_rows
+                self.endResetModel()
+                return
+
+            self.layoutAboutToBeChanged.emit()
+            old_persistent = self.persistentIndexList()
+            if old_persistent:
+                old_keys = [self._row_identity(r) for r in self._rows]
+                new_pos = {self._row_identity(r): idx for idx, r in enumerate(new_rows)}
+                self._rows = new_rows
+                new_persistent: list[QModelIndex] = []
+                for idx in old_persistent:
+                    if idx.isValid() and 0 <= idx.row() < len(old_keys):
+                        target_row = new_pos.get(old_keys[idx.row()], -1)
+                        new_persistent.append(
+                            self.index(target_row, idx.column()) if target_row >= 0 else QModelIndex()
+                        )
+                    else:
+                        new_persistent.append(QModelIndex())
+                self.changePersistentIndexList(old_persistent, new_persistent)
+            else:
+                self._rows = new_rows
+            self.layoutChanged.emit()
 
         # ------------------------------------------------------------------
         # QAbstractTableModel interface
@@ -542,7 +666,7 @@ def build_duplicate_table_model_class(theme_mixin: type, mono_font_factory: Any)
                                 [Qt.ItemDataRole.DisplayRole],
                             )
                             break
-                self.checked_changed.emit(len(self._checked_ids))
+                self.checked_changed.emit(self.checked_count(visible_only=True))
                 return True
             return False
 
@@ -611,7 +735,7 @@ def build_duplicate_table_model_class(theme_mixin: type, mono_font_factory: Any)
                 return int(align | Qt.AlignmentFlag.AlignVCenter)
             if role == Qt.ItemDataRole.ToolTipRole:
                 kind = "疑似分集" if grp.is_possible_multipart else "完全重复"
-                return f"标准编码: {grp.canonical_code}\n类型: {kind}\n共 {grp.count} 条记录（点击展开或折叠）"
+                return f"标准编码: {grp.canonical_code}\n类型: {kind}\n共 {grp.count} 条"
             return None
 
         def _record_row_data(
