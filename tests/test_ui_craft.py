@@ -622,16 +622,20 @@ def test_win32_win10_setwindowpos_nudge_and_popup_filter(
     dlg = QDialog()
     menu = QMenu()
     try:
+        win32_style.sync_win32_theme("light")
         dlg.show()
         QApplication.processEvents()
-        # Installed Win32WindowStyler automatically styled QDialog on Show!
-        assert len(nudge_calls) >= 1
-        before = len(nudge_calls)
+        dlg_hwnd = int(dlg.winId())
+        # WinIdChange pre-styled DWM before map; initial Show emits 0 SWP_FRAMECHANGED nudges
+        assert dlg.property("_win32_dwm_theme") == "light"
+        assert [c for c in nudge_calls if c[0] == dlg_hwnd] == []
         assert win32_style._is_styleable_window(dlg) is True
         assert win32_style._is_styleable_window(menu) is False
-        assert win32_style.apply_win32_window_theme(dlg, "dark") is True
-        assert len(nudge_calls) == before + 1
-        assert bool(nudge_calls[-1][1] & win32_style.SWP_FRAMECHANGED)
+        assert win32_style.sync_win32_theme("dark") >= 1
+        assert dlg.property("_win32_dwm_theme") == "dark"
+        dlg_nudges = [c for c in nudge_calls if c[0] == dlg_hwnd]
+        assert len(dlg_nudges) >= 1
+        assert bool(dlg_nudges[-1][1] & win32_style.SWP_FRAMECHANGED)
     finally:
         dlg.close()
         dlg.deleteLater()
