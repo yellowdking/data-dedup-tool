@@ -5,9 +5,10 @@ from __future__ import annotations
 import re
 from typing import Optional
 
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import QSize, Qt, QTimer
 from PySide6.QtWidgets import (
     QApplication,
+    QComboBox,
     QDialog,
     QFormLayout,
     QFrame,
@@ -25,13 +26,105 @@ from src.core.normalizer import clean_text, split_known_extension
 from src.core.rules import RuleRegistry
 from src.ui.icons import render_icon_pixmap
 from src.ui.proxy_style import AppProxyStyle
+from src.ui.table_header import ColumnSpec
 from src.ui.theme import get_palette
-from src.ui.widgets import WorkerThread
+from src.ui.widgets import ScrollableDetailDialog, WorkerThread
 
 # Defense-in-depth detector for nested quantifiers such as (a+)+, (.*)*, (\w+){2,}
 _RE_NESTED_QUANTIFIER = re.compile(
     r"\((?:[^()\\]|\\.)*[+*](?:[^()\\]|\\.)*\)\s*(?:[+*]|\{\s*\d+\s*,)"
 )
+
+
+def compact_btn(text: str, slot, *, variant: str = "", icon_size: int = 0) -> QPushButton:
+    """Create a compact push button wired to ``slot``."""
+    btn = QPushButton(text)
+    btn.setProperty("compact", True)
+    if variant:
+        btn.setProperty("variant", variant)
+    if icon_size > 0:
+        btn.setIconSize(QSize(icon_size, icon_size))
+    btn.clicked.connect(slot)
+    return btn
+
+
+def make_option_combo(
+    items: tuple[tuple[str, str], ...],
+    current: str,
+    width: int,
+    slot,
+) -> QComboBox:
+    """Create a fixed-width option combo box initialized to ``current``."""
+    combo = QComboBox()
+    for label, value in items:
+        combo.addItem(label, value)
+    combo.setFixedWidth(width)
+    idx = combo.findData(current)
+    if idx >= 0:
+        combo.setCurrentIndex(idx)
+    combo.currentIndexChanged.connect(slot)
+    return combo
+
+
+def _tspec(
+    k: str,
+    lbl: str,
+    w: int,
+    vis: bool = True,
+    mw: int = 90,
+    lock: bool = False,
+    sw: float = 0.0,
+    cat: str = "basic",
+) -> ColumnSpec:
+    return ColumnSpec(k, lbl, w, vis, mw, False, lock, sw, cat)
+
+
+TESTER_SPECS: tuple[ColumnSpec, ...] = (
+    _tspec("raw", "原始输入", 210, True, 100, True, 0.4),
+    _tspec("cleaned", "清洗后文本", 170, True, 90, False, 0.3),
+    _tspec("code", "标准编码", 136, True, 90, True),
+    _tspec("prefix", "前缀", 78, False, 56, False, 0.0, "advanced"),
+    _tspec("tags", "版本标签", 110, False, 70, False, 0.0, "advanced"),
+    _tspec("part", "分集", 68, False, 52, False, 0.0, "advanced"),
+    _tspec("rule", "匹配规则", 150, True, 90, False, 0.15),
+    _tspec("note", "置信度 / 备注", 150, True, 90, False, 0.15),
+)
+
+
+def make_settings_card(title: str) -> tuple[QFrame, QVBoxLayout]:
+    """Create a titled settings card frame and its inner vertical layout."""
+    card = QFrame()
+    card.setProperty("card", True)
+    lay = QVBoxLayout(card)
+    lay.setContentsMargins(16, 12, 16, 12)
+    lay.setSpacing(8)
+    lbl = QLabel(title)
+    lbl.setProperty("role", "section")
+    lay.addWidget(lbl)
+    return card, lay
+
+
+def show_detail_err(parent: QWidget, title: str, summary: str, detail: object) -> None:
+    """Display a scrollable error detail dialog."""
+    ScrollableDetailDialog(title, summary, str(detail), parent=parent).exec()
+
+
+def confirm_danger_action(
+    parent: QWidget,
+    title: str,
+    summary: str,
+    confirm_label: str,
+) -> bool:
+    """Ask confirmation for a destructive settings action."""
+    dlg = ScrollableDetailDialog(
+        title=title,
+        summary=summary,
+        confirm_mode=True,
+        confirm_label=confirm_label,
+        danger=True,
+        parent=parent,
+    )
+    return dlg.exec() == ScrollableDetailDialog.DialogCode.Accepted
 
 
 def _detect_theme(widget: Optional[QWidget] = None) -> str:
