@@ -9,13 +9,14 @@ import tomllib
 from pathlib import Path
 from typing import Optional
 
-from PySide6.QtCore import QByteArray, QRect, QSize, Qt, QTimer, QUrl
+from PySide6.QtCore import QByteArray, QPoint, QRect, QSize, Qt, QTimer, QUrl
 from PySide6.QtGui import (
     QCloseEvent,
     QDesktopServices,
     QDragEnterEvent,
     QDropEvent,
     QGuiApplication,
+    QHideEvent,
     QIcon,
     QKeySequence,
     QResizeEvent,
@@ -41,13 +42,22 @@ from src.core.scanner import SUPPORTED_DOCUMENT_EXTENSIONS
 from src.ui.app_context import AppContext
 from src.ui.delegates import apply_table_density, sync_widget_craft_theme
 from src.ui.icons import get_brand_pixmap, get_icon, prewarm_common_icons
-from src.ui.proxy_style import sync_app_palette_and_popups, sync_app_style_theme
+from src.ui.proxy_style import (
+    apply_scoped_view_stylesheet,
+    sync_app_palette_and_popups,
+    sync_app_style_theme,
+)
 from src.ui.theme import build_stylesheet, get_palette, set_active_appearance
+from src.ui.theme_transition import ThemeTransitionController
 from src.ui.view_library import LibraryView
 from src.ui.widgets import ScrollableDetailDialog, ToastNotification, WorkspaceSwitcher
-from src.ui.win32_style import sync_win32_theme
+from src.ui.win32_style import (
+    apply_win32_window_theme,
+    blend_win32_window_theme,
+    sync_win32_theme,
+)
 
-_FALLBACK_VERSION = "2.2.0"
+_FALLBACK_VERSION = "2.3.0"
 _DB_FILE_EXTENSIONS = {".db", ".sqlite", ".sqlite3"}
 
 
@@ -120,6 +130,8 @@ class MainWindow(QMainWindow):
         self._dirty_views: set[int] = set()
         self._theme_dirty_views: set[int] = set()
         self._applied_appearance_key: Optional[tuple[str, str, str]] = None
+        self._pending_theme_anchor: Optional[QPoint] = None
+        self._theme_transition = ThemeTransitionController(self)
         self._shortcuts: list[QShortcut] = []
         self._nav_buttons: list[QPushButton] = []
         self._nav_by_index: dict[int, QPushButton] = {}
@@ -385,9 +397,11 @@ class MainWindow(QMainWindow):
         if key is None:
             norm = "dark" if self.ctx.config.theme == "dark" else "light"
             preset, density = self._sync_appearance_state()
+            key = (norm, preset, density)
         else:
             norm, preset, density = key
-        view.setStyleSheet(build_stylesheet(norm, preset=preset, density=density))
+        qss = build_stylesheet(norm, preset=preset, density=density)
+        apply_scoped_view_stylesheet(view, qss, key)
         sync_widget_craft_theme(view, norm)
         apply_table_density(view, density)
         apply_fn = getattr(view, "apply_theme", None)
@@ -668,7 +682,14 @@ class MainWindow(QMainWindow):
 
     def _toggle_theme(self) -> None:
         next_theme = "light" if self.ctx.config.theme == "dark" else "dark"
-        self.ctx.set_theme(next_theme)
+        if hasattr(self, "_theme_btn") and hasattr(self, "_central"):
+            self._pending_theme_anchor = self._theme_btn.mapTo(
+                self._central, self._theme_btn.rect().center()
+            )
+        try:
+            self.ctx.set_theme(next_theme, defer_save=True)
+        finally:
+            self._pending_theme_anchor = None
 
     def _sync_appearance_state(self) -> tuple[str, str]:
         preset = getattr(self.ctx.config, "ui_preset", "linear")
@@ -679,27 +700,35 @@ class MainWindow(QMainWindow):
     def _on_appearance_changed(self) -> None:
         self._apply_theme(self.ctx.config.theme)
 
-    def _apply_theme(self, theme: str, *, force: bool = False) -> None:
-        norm = "dark" if theme == "dark" else "light"
-        preset, density = self._sync_appearance_state()
-        key = (norm, preset, density)
-        if not force and self._applied_appearance_key == key:
-            return
+    def _apply_theme_impl(
+        self,
+        norm: str,
+        preset: str,
+        density: str,
+        key: tuple[str, str, str],
+        *,
+        exclude_self_dwm: bool,
+    ) -> None:
         self._applied_appearance_key = key
         p = get_palette(norm, preset=preset)
-
-        app = QApplication.instance()
-        if app is not None:
-            if app.styleSheet():
-                app.setStyleSheet("")
-            sync_app_palette_and_popups(app, norm, preset=preset, density=density)
-        sync_app_style_theme(norm)
-        sync_win32_theme(norm)
-
         qss = build_stylesheet(norm, preset=preset, density=density)
         current_idx = self._stack.currentIndex()
-        self.setUpdatesEnabled(False)
+
+        was_enabled = self.updatesEnabled()
+        if was_enabled:
+            self.setUpdatesEnabled(False)
         try:
+            app = QApplication.instance()
+            if app is not None:
+                if app.styleSheet():
+                    app.setStyleSheet("")
+                sync_app_palette_and_popups(app, norm, preset=preset, density=density)
+            sync_app_style_theme(norm)
+            sync_win32_theme(
+                norm,
+                exclude_widget=self if exclude_self_dwm else None,
+            )
+
             self._sidebar.setStyleSheet(qss)
             sync_widget_craft_theme(self._sidebar, norm)
 
@@ -735,7 +764,52 @@ class MainWindow(QMainWindow):
                 else:
                     self._theme_dirty_views.add(idx)
         finally:
-            self.setUpdatesEnabled(True)
+            if was_enabled:
+                self.setUpdatesEnabled(True)
+
+    def _apply_theme(self, theme: str, *, force: bool = False) -> None:
+        norm = "dark" if theme == "dark" else "light"
+        preset, density = self._sync_appearance_state()
+        key = (norm, preset, density)
+        prev_key = self._applied_appearance_key
+        if not force and prev_key == key:
+            return
+
+        anchor = self._pending_theme_anchor
+        self._pending_theme_anchor = None
+
+        if prev_key is None or prev_key == key:
+            self._apply_theme_impl(norm, preset, density, key, exclude_self_dwm=False)
+            return
+
+        prev_theme, prev_preset, _prev_density = prev_key
+        p = get_palette(norm, preset=preset)
+
+        def _apply_sync() -> None:
+            self._apply_theme_impl(norm, preset, density, key, exclude_self_dwm=True)
+
+        def _blend_dwm(t: float) -> None:
+            blend_win32_window_theme(
+                self,
+                prev_theme,
+                norm,
+                t,
+                from_preset=prev_preset,
+                to_preset=preset,
+            )
+
+        def _finish_dwm() -> None:
+            apply_win32_window_theme(self, norm, palette=p)
+
+        self._theme_transition.run_transition(
+            self,
+            self._central,
+            _apply_sync,
+            anchor=anchor,
+            dwm_blend_fn=_blend_dwm,
+            on_finished=_finish_dwm,
+            force_animate=bool(getattr(self, "_force_theme_animate", False)),
+        )
 
     def _show_toast(self, message: str, level: str) -> None:
         self._toast.show_message(message, level=level, theme=self.ctx.config.theme)
@@ -863,10 +937,25 @@ class MainWindow(QMainWindow):
         if dlg.exec() == QDialog.DialogCode.Accepted:
             self._on_db_selected(str(db_path))
 
+    def _finalize_win32_theme(self) -> None:
+        if self._applied_appearance_key is None:
+            return
+        norm, preset, _density = self._applied_appearance_key
+        apply_win32_window_theme(self, norm, palette=get_palette(norm, preset=preset))
+
     def resizeEvent(self, event: QResizeEvent) -> None:
+        if hasattr(self, "_theme_transition") and self._theme_transition.is_running:
+            self._theme_transition.abort()
+            self._finalize_win32_theme()
         super().resizeEvent(event)
         if hasattr(self, "_toast") and self._toast.isVisible():
             self._toast._reposition()
+
+    def hideEvent(self, event: QHideEvent) -> None:
+        if hasattr(self, "_theme_transition") and self._theme_transition.is_running:
+            self._theme_transition.abort()
+            self._finalize_win32_theme()
+        super().hideEvent(event)
 
     @staticmethod
     def _flush_table_headers() -> None:
@@ -903,6 +992,8 @@ class MainWindow(QMainWindow):
         if self._is_shut_down:
             return
         self._is_shut_down = True
+        if hasattr(self, "_theme_transition"):
+            self._theme_transition.abort()
         for view in self._views:
             if view is None:
                 continue
