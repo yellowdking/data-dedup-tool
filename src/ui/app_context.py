@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from typing import Optional
 
@@ -19,6 +20,7 @@ class AppContext(QObject):
     data_changed = Signal()
     db_about_to_switch = Signal()
     db_switched = Signal(str)
+    db_renamed = Signal(str)
     rules_changed = Signal()
     settings_changed = Signal()
     table_layouts_reset = Signal()
@@ -68,15 +70,97 @@ class AppContext(QObject):
         self.data_changed.emit()
         return target
 
-    def create_database(self, db_path: str | Path, overwrite: bool = False) -> Path:
+    def get_db_display_name(self, db_path: Optional[str | Path] = None) -> str:
+        """Return the display name for ``db_path`` (or the active database)."""
+        target = self.db.db_path if db_path is None else db_path
+        return self.config_manager.get_db_display_name(target)
+
+    def create_database(
+        self,
+        db_path: str | Path,
+        overwrite: bool = False,
+        display_name: Optional[str] = None,
+    ) -> Path:
         target = Path(db_path).resolve()
         self.db_about_to_switch.emit()
         self.db.create_database(target, overwrite=overwrite)
         self.config_manager.add_recent_db(target, set_current=True)
+        if display_name is not None:
+            cleaned = str(display_name).strip()
+            self.config_manager.set_db_display_name(target, None)
+            default_name = self.config_manager.get_db_display_name(target)
+            if cleaned and cleaned != default_name:
+                self.config_manager.set_db_display_name(target, cleaned)
         self.config_manager.save()
         self.db_switched.emit(str(target))
         self.data_changed.emit()
         return target
+
+    def rename_database(
+        self,
+        new_name: str,
+        db_path: Optional[str | Path] = None,
+    ) -> tuple[Path | str, bool]:
+        """Rename a managed active DB file on disk when safe, or update its display alias."""
+        cleaned = str(new_name or "").strip()
+        if not cleaned:
+            raise ValueError("数据库名称不能为空")
+
+        raw_target = self.db.db_path if db_path is None else str(db_path).strip()
+        if raw_target == ":memory:":
+            self.db_renamed.emit(":memory:")
+            return (":memory:", False)
+
+        raw_target_obj = Path(raw_target).expanduser()
+        resolved_target = (
+            raw_target_obj.parent.resolve() / raw_target_obj.name
+            if raw_target_obj.name
+            else raw_target_obj.resolve()
+        )
+        is_active = (not self.db.is_memory) and (
+            os.path.normcase(str(Path(self.db.db_path).resolve()))
+            == os.path.normcase(str(resolved_target))
+        )
+
+        candidate: Optional[Path] = None
+        valid_name, _ = self.config_manager.validate_db_filename(cleaned)
+        if is_active and valid_name and self.config_manager.is_managed_db_path(resolved_target):
+            stem = self.config_manager._strip_single_db_suffix(cleaned)
+            ext = (
+                resolved_target.suffix
+                if resolved_target.suffix.lower() in (".db", ".sqlite", ".sqlite3")
+                else ".db"
+            )
+            # Keep requested filename casing (Path.resolve() on Windows folds to existing NTFS casing).
+            maybe = resolved_target.parent / f"{stem}{ext}"
+            same_norm = os.path.normcase(str(maybe)) == os.path.normcase(str(resolved_target))
+            if same_norm:
+                if str(maybe) != str(resolved_target):
+                    candidate = maybe
+            else:
+                collision = any(
+                    Path(f"{maybe}{sfx}").exists() for sfx in ("", "-wal", "-shm")
+                )
+                if not collision:
+                    candidate = maybe
+
+        if candidate is not None:
+            self.db_about_to_switch.emit()
+            final_path = self.db.rename_database_file(candidate)
+            self.config_manager.update_db_path_references(
+                resolved_target, final_path, new_display_name=""
+            )
+            self.config_manager.save()
+            self.db_switched.emit(str(final_path))
+            return (final_path, True)
+
+        self.config_manager.set_db_display_name(resolved_target, None)
+        default_name = self.config_manager.get_db_display_name(resolved_target)
+        if cleaned != default_name:
+            self.config_manager.set_db_display_name(resolved_target, cleaned)
+        self.config_manager.save()
+        self.db_renamed.emit(str(resolved_target))
+        return (resolved_target, False)
 
     def save_rules(self) -> None:
         self.rule_registry.save_custom_rules(self.config.custom_rules_path)
