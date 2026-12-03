@@ -36,7 +36,6 @@ from src.ui.theme import (
 )
 from src.ui.view_duplicates import DuplicatesView
 from src.ui.view_settings import SettingsView
-from src.ui.widgets import WorkspaceSwitcher
 
 
 @pytest.fixture(scope="session")
