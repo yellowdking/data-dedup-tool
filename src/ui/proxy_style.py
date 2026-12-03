@@ -13,6 +13,7 @@ Replaces broken/native OS indicators with razor-sharp antialiased vector craft:
 
 from __future__ import annotations
 
+import weakref
 from functools import lru_cache
 from typing import Optional
 
@@ -25,6 +26,7 @@ from PySide6.QtWidgets import (
     QDialog,
     QMenu,
     QProxyStyle,
+    QStackedWidget,
     QStyle,
     QStyleFactory,
     QStyleOption,
@@ -46,6 +48,10 @@ _STYLE_ATTR = "_app_proxy_style"
 _POPUP_STYLER_ATTR = "_theme_popup_styler"
 _PALETTE_KEY_ATTR = "_applied_palette_key"
 _STYLED_KEY_PROP = "_styled_appearance_key"
+_SCOPED_QSS_KEY_PROP = "_scoped_qss_key"
+_SCOPED_STACK_HOOKED_ATTR = "_scoped_stack_hooked"
+_SCOPED_PENDING_QSS_ATTR = "_scoped_pending_qss"
+_SCOPED_PENDING_KEY_ATTR = "_scoped_pending_key"
 
 
 class AppProxyStyle(QProxyStyle):
@@ -690,3 +696,53 @@ def sync_app_palette_and_popups(
         preset=eff_preset,
         density=eff_density,
     )
+
+
+def _apply_widget_qss_if_stale(
+    widget: QWidget,
+    qss: str,
+    appearance_key: object,
+) -> None:
+    if appearance_key is None or widget.property(_SCOPED_QSS_KEY_PROP) != appearance_key:
+        widget.setStyleSheet(qss)
+        widget.setProperty(_SCOPED_QSS_KEY_PROP, appearance_key)
+
+
+def apply_scoped_view_stylesheet(
+    view: QWidget,
+    qss: str,
+    appearance_key: object,
+) -> None:
+    """Apply view QSS, scoping ``CompareView`` to header + active mode page."""
+    mode_stack = getattr(view, "_mode_stack", None)
+    header = getattr(view, "_header", None)
+    if isinstance(mode_stack, QStackedWidget) and isinstance(header, QWidget):
+        if view.styleSheet():
+            view.setStyleSheet("")
+        _apply_widget_qss_if_stale(header, qss, appearance_key)
+        setattr(mode_stack, _SCOPED_PENDING_QSS_ATTR, qss)
+        setattr(mode_stack, _SCOPED_PENDING_KEY_ATTR, appearance_key)
+        current = mode_stack.currentWidget()
+        if current is not None:
+            _apply_widget_qss_if_stale(current, qss, appearance_key)
+        if not getattr(mode_stack, _SCOPED_STACK_HOOKED_ATTR, False):
+            stack_ref = weakref.ref(mode_stack)
+
+            def _on_mode_changed(index: int) -> None:
+                stack = stack_ref()
+                if stack is None:
+                    return
+                page = stack.widget(index)
+                if page is None:
+                    return
+                pending_qss = getattr(stack, _SCOPED_PENDING_QSS_ATTR, None)
+                pending_key = getattr(stack, _SCOPED_PENDING_KEY_ATTR, None)
+                if pending_qss is None:
+                    return
+                _apply_widget_qss_if_stale(page, pending_qss, pending_key)
+
+            mode_stack.currentChanged.connect(_on_mode_changed)
+            setattr(mode_stack, _SCOPED_STACK_HOOKED_ATTR, True)
+        return
+
+    view.setStyleSheet(qss)
