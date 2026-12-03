@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import threading
 from typing import Any, Optional
 
 from PySide6.QtCore import QItemSelectionModel, QPoint, QSize, Qt
@@ -129,7 +130,7 @@ class TablesSourcePanelMixin:
         self._btn_move_up.setProperty("iconOnly", True)
         self._btn_move_up.setProperty("variant", "ghost")
         self._btn_move_up.setIconSize(QSize(15, 15))
-        self._btn_move_up.setToolTip("上移选中表格（影响合并保留首条/末条与按位置对齐顺序）")
+        self._btn_move_up.setToolTip("上移")
         self._btn_move_up.clicked.connect(lambda: self._move_selected_table(-1))
         strip.addWidget(self._btn_move_up)
 
@@ -137,7 +138,7 @@ class TablesSourcePanelMixin:
         self._btn_move_down.setProperty("iconOnly", True)
         self._btn_move_down.setProperty("variant", "ghost")
         self._btn_move_down.setIconSize(QSize(15, 15))
-        self._btn_move_down.setToolTip("下移选中表格")
+        self._btn_move_down.setToolTip("下移")
         self._btn_move_down.clicked.connect(lambda: self._move_selected_table(1))
         strip.addWidget(self._btn_move_down)
 
@@ -145,7 +146,7 @@ class TablesSourcePanelMixin:
         self._btn_source_more.setProperty("iconOnly", True)
         self._btn_source_more.setProperty("variant", "ghost")
         self._btn_source_more.setIconSize(QSize(15, 15))
-        self._btn_source_more.setToolTip("更多操作（带选项导入 / 反选 / 重命名 / 删除 / 打包导出 / 清空）")
+        self._btn_source_more.setToolTip("更多操作")
         self._source_more_menu = QMenu(self._btn_source_more)
         self._act_src_opts = self._source_more_menu.addAction(
             "带选项导入文件...", lambda: self._pick_files(force_options=True)
@@ -257,6 +258,9 @@ class TablesSourcePanelMixin:
         for attr in ("_inspect_worker", "_load_worker", "_db_load_worker"):
             worker = getattr(self, attr, None)
             if worker is not None:
+                ev = getattr(worker, "_cancel_event", None)
+                if isinstance(ev, threading.Event):
+                    ev.set()
                 try:
                     worker.cancel()
                 except RuntimeError:
@@ -264,7 +268,7 @@ class TablesSourcePanelMixin:
         self._left_progress.setVisible(False)
         self._btn_cancel_left.setVisible(False)
         self._sync_controls_state()
-        self.ctx.notify("已请求取消加载任务", "info")
+        self.ctx.notify("已取消加载", "info")
 
     def _on_left_cancelled(self, gen: int, *, is_inspect: bool = False, is_db: bool = False) -> None:
         expected = self._inspect_gen if is_inspect else (self._db_load_gen if is_db else self._load_gen)
@@ -305,6 +309,8 @@ class TablesSourcePanelMixin:
         self._left_progress.setVisible(False)
         self._btn_cancel_left.setVisible(False)
         self._sync_controls_state()
+        if "InterruptedError" in detail or detail.strip().startswith("操作已取消"):
+            return
         ScrollableDetailDialog("加载文件出错", "后台读取表格文件时发生异常：", detail, parent=self).exec()
 
     def _select_table_by_id(self, table_id: str) -> None:
@@ -407,6 +413,7 @@ class TablesSourcePanelMixin:
                 if tbl is not None:
                     ordered.append(tbl)
         self._tables = ordered
+        self._invalidate_stale_results(dedup=False, merge=True)
         self._refresh_column_and_table_selectors()
         self._sync_controls_state()
 
@@ -560,7 +567,7 @@ class TablesSourcePanelMixin:
 
         act_cols = menu.addAction(
             get_icon("columns", 14, theme=theme),
-            "列管理（重命名/删列/统计）...",
+            "列管理...",
             lambda: self._open_column_manager(tbl),
         )
         act_cols.setEnabled(not locked)
@@ -603,7 +610,7 @@ class TablesSourcePanelMixin:
         total = len(self._tables)
         checked = len(self.checked_tables())
         self._table_count_lbl.setText(f"{checked}/{total} 已选")
-        self._dedup_scope_lbl.setText(f"已勾选 {checked} 张表参与")
+        self._dedup_scope_lbl.setText(f"已选 {checked} 张表")
         all_checked = total > 0 and checked == total
         self._btn_sel_all.setText("取消全选" if all_checked else "全选")
         if hasattr(self, "_page_header"):
