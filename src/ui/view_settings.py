@@ -7,12 +7,11 @@ from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
-from PySide6.QtCore import QSize, Qt, QTimer, QUrl
-from PySide6.QtGui import QColor, QDesktopServices, QFont
+from PySide6.QtCore import Qt, QTimer, QUrl
+from PySide6.QtGui import QColor, QDesktopServices, QFont, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
-    QComboBox,
     QDialog,
     QFrame,
     QHBoxLayout,
@@ -21,7 +20,6 @@ from PySide6.QtWidgets import (
     QListWidget,
     QListWidgetItem,
     QPlainTextEdit,
-    QPushButton,
     QScrollArea,
     QSpinBox,
     QStackedWidget,
@@ -40,21 +38,25 @@ from src.ui.delegates import (
     ROLE_COPY_TEXT,
     apply_slim_scrollbars,
     enhance_table_view,
-    sync_widget_craft_theme,
 )
 from src.ui.icons import get_icon
 from src.ui.settings_rule_dialog import (
+    TESTER_SPECS as _TESTER_SPECS,
     RuleEditorDialog,
     _extract_test_line_target,
     _stop_worker_safely,
     _validate_custom_regex_safe,
+    compact_btn as _compact_btn,
+    confirm_danger_action as _confirm_danger_dlg,
+    make_option_combo as _make_option_combo,
+    make_settings_card as _make_card_fn,
+    show_detail_err as _show_detail_err,
 )
-from src.ui.table_header import ColumnSpec, TableHeaderManager
+from src.ui.table_header import TableHeaderManager
 from src.ui.theme import get_mono_font, get_palette
 from src.ui.widgets import (
     EmptyStateWidget,
     PageHeaderBar,
-    ScrollableDetailDialog,
     WorkerThread,
     format_file_size,
 )
@@ -67,44 +69,6 @@ __all__ = [
 ]
 
 _MAX_TEST_PREVIEW_ROWS: int = 500
-
-def _tspec(k: str, lbl: str, w: int, vis: bool = True, mw: int = 90, lock: bool = False, sw: float = 0.0, cat: str = "basic") -> ColumnSpec:
-    return ColumnSpec(k, lbl, w, vis, mw, False, lock, sw, cat)
-
-
-_TESTER_SPECS: tuple[ColumnSpec, ...] = (
-    _tspec("raw", "原始输入", 210, True, 100, True, 0.4),
-    _tspec("cleaned", "清洗后文本", 170, True, 90, False, 0.3),
-    _tspec("code", "标准编码", 136, True, 90, True),
-    _tspec("prefix", "前缀", 78, False, 56, False, 0.0, "advanced"),
-    _tspec("tags", "版本标签", 110, False, 70, False, 0.0, "advanced"),
-    _tspec("part", "分集", 68, False, 52, False, 0.0, "advanced"),
-    _tspec("rule", "匹配规则", 150, True, 90, False, 0.15),
-    _tspec("note", "置信度 / 备注", 150, True, 90, False, 0.15),
-)
-
-
-def _compact_btn(text: str, slot, *, variant: str = "", icon_size: int = 0) -> QPushButton:
-    btn = QPushButton(text)
-    btn.setProperty("compact", True)
-    if variant:
-        btn.setProperty("variant", variant)
-    if icon_size > 0:
-        btn.setIconSize(QSize(icon_size, icon_size))
-    btn.clicked.connect(slot)
-    return btn
-
-
-def _make_option_combo(items: tuple[tuple[str, str], ...], current: str, width: int, slot) -> QComboBox:
-    combo = QComboBox()
-    for label, value in items:
-        combo.addItem(label, value)
-    combo.setFixedWidth(width)
-    idx = combo.findData(current)
-    if idx >= 0:
-        combo.setCurrentIndex(idx)
-    combo.currentIndexChanged.connect(slot)
-    return combo
 
 
 class SettingsView(QWidget):
@@ -125,6 +89,8 @@ class SettingsView(QWidget):
         self._setup_ui()
         self._refresh_icons(self.ctx.config.theme)
         self.ctx.db_switched.connect(self._on_db_switched)
+        if hasattr(self.ctx, "db_renamed"):
+            self.ctx.db_renamed.connect(self._on_db_renamed)
         self.ctx.data_changed.connect(self._on_data_changed)
         self.ctx.settings_changed.connect(self._sync_settings_ui)
         self.ctx.appearance_changed.connect(self._sync_settings_ui)
@@ -233,6 +199,7 @@ class SettingsView(QWidget):
             (self._btn_edit_rule, "edit", std),
             (self._btn_del_rule, "trash", dng),
             (self._btn_reset_layouts, "refresh-cw", std),
+            (self._btn_rename_db, "edit", std),
             (self._btn_backup_now, "archive", cta),
             (self._btn_refresh_bak, "refresh-cw", std),
             (self._btn_open_dir, "folder-open", std),
@@ -260,7 +227,6 @@ class SettingsView(QWidget):
 
         self._backup_empty.apply_theme(theme)
         self._refresh_icons(theme)
-        sync_widget_craft_theme(self, theme)
 
     def _is_worker_running(self, worker: Optional[WorkerThread]) -> bool:
         if worker is None:
@@ -301,6 +267,10 @@ class SettingsView(QWidget):
         )
         apply_slim_scrollbars(self._test_input, theme=theme)
         self._test_input.textChanged.connect(lambda: self._test_timer.start())
+        for seq in ("Ctrl+Return", "Ctrl+Enter"):
+            sc = QShortcut(QKeySequence(seq), self._test_input)
+            sc.setContext(Qt.ShortcutContext.WidgetShortcut)
+            sc.activated.connect(self.run_parser_test)
         layout.addWidget(self._test_input)
 
         self._test_notice_label = QLabel("")
@@ -330,15 +300,15 @@ class SettingsView(QWidget):
         return widget
 
     def _fill_tester_samples(self) -> None:
-        self._test_input.setPlainText(
-            "ABC-000123_4K_CHS_CD1.mp4\n"
-            "PRJ-0042_Part2.mkv\n"
-            "ABC-101 / DEF-202.mkv\n"
-            "D:\\Data\\DEV-108\\1.mp4\n"
-            "100SEC-456_FHD.mkv\n"
-            "CAT-2024-0088.mkv\n"
-            "report_H264_1080P.mp4"
-        )
+        self._test_input.setPlainText("\n".join((
+            "ABC-000123_4K_CHS_CD1.mp4",
+            "PRJ-0042_Part2.mkv",
+            "ABC-101 / DEF-202.mkv",
+            r"D:\Data\DEV-108\1.mp4",
+            "100SEC-456_FHD.mkv",
+            "CAT-2024-0088.mkv",
+            "report_H264_1080P.mp4",
+        )))
 
     def run_parser_test(self) -> None:
         self._test_timer.stop()
@@ -497,29 +467,10 @@ class SettingsView(QWidget):
             self._edit_selected_rule()
 
     def _show_err(self, title: str, summary: str, detail: object) -> None:
-        ScrollableDetailDialog(title, summary, str(detail), parent=self).exec()
+        _show_detail_err(self, title, summary, detail)
 
     def _confirm_danger(self, title: str, summary: str, confirm_label: str) -> bool:
-        dlg = ScrollableDetailDialog(
-            title=title,
-            summary=summary,
-            confirm_mode=True,
-            confirm_label=confirm_label,
-            danger=True,
-            parent=self,
-        )
-        return dlg.exec() == ScrollableDetailDialog.DialogCode.Accepted
-
-    def _make_card(self, title: str) -> tuple[QFrame, QVBoxLayout]:
-        card = QFrame()
-        card.setProperty("card", True)
-        lay = QVBoxLayout(card)
-        lay.setContentsMargins(16, 12, 16, 12)
-        lay.setSpacing(8)
-        lbl = QLabel(title)
-        lbl.setProperty("role", "section")
-        lay.addWidget(lbl)
-        return card, lay
+        return _confirm_danger_dlg(self, title, summary, confirm_label)
 
     def _on_rule_check_changed(self, item: QTableWidgetItem) -> None:
         if item.column() != 0:
@@ -612,7 +563,7 @@ class SettingsView(QWidget):
         layout.setSpacing(12)
 
         # Card 1: 界面与表格
-        pref_card, pref_lay = self._make_card("界面与表格")
+        pref_card, pref_lay = _make_card_fn("界面与表格")
         appearance_row = QHBoxLayout()
         appearance_row.setSpacing(10)
 
@@ -660,7 +611,7 @@ class SettingsView(QWidget):
         layout.addWidget(pref_card)
 
         # Card 2: 伴随扩展名过滤
-        ext_card, ext_layout = self._make_card("伴随扩展名过滤")
+        ext_card, ext_layout = _make_card_fn("伴随扩展名过滤")
         self._chk_default_ignore = QCheckBox("忽略伴随扩展名")
         self._chk_default_ignore.setChecked(self.ctx.config.ignore_companion_files)
         ext_layout.addWidget(self._chk_default_ignore)
@@ -680,11 +631,16 @@ class SettingsView(QWidget):
         layout.addWidget(ext_card)
 
         # Card 3: 数据库备份与维护
-        db_card, db_layout = self._make_card("数据库备份与维护")
-        self._db_path_label = QLabel(f"当前库：{self.ctx.db.db_path}")
+        db_card, db_layout = _make_card_fn("数据库备份与维护")
+        db_path_row = QHBoxLayout()
+        db_path_row.setSpacing(8)
+        self._db_path_label = QLabel(self._format_db_label())
         self._db_path_label.setProperty("role", "muted")
         self._db_path_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        db_layout.addWidget(self._db_path_label)
+        db_path_row.addWidget(self._db_path_label, 1)
+        self._btn_rename_db = _compact_btn("重命名", self._rename_database, icon_size=14)
+        db_path_row.addWidget(self._btn_rename_db)
+        db_layout.addLayout(db_path_row)
 
         policy_row = QHBoxLayout()
         policy_row.setSpacing(10)
@@ -765,8 +721,30 @@ class SettingsView(QWidget):
             self._show_err("重置表格布局失败", "重置表格列布局时发生错误：", exc)
 
     def _set_db_actions_enabled(self, enabled: bool) -> None:
-        for btn in (self._btn_backup_now, self._btn_restore, self._btn_delete_bak, self._btn_refresh_bak, self._btn_clear_db):
+        for btn in (self._btn_rename_db, self._btn_backup_now, self._btn_restore, self._btn_delete_bak, self._btn_refresh_bak, self._btn_clear_db):
             btn.setEnabled(enabled)
+
+    def _format_db_label(self) -> str:
+        db_path = str(self.ctx.db.db_path)
+        name = self.ctx.get_db_display_name(db_path) if hasattr(self.ctx, "get_db_display_name") else Path(db_path).stem
+        return f"当前库：{name} · {db_path}"
+
+    def _on_db_renamed(self, _path: str = "") -> None:
+        self._db_path_label.setText(self._format_db_label())
+
+    def _rename_database(self) -> None:
+        from src.ui.db_dialogs import RenameDatabaseDialog
+
+        dlg = RenameDatabaseDialog(self.ctx.get_db_display_name(), parent=self)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        try:
+            final_path, on_disk = self.ctx.rename_database(dlg.new_name)
+            shown = self.ctx.get_db_display_name(final_path)
+            self._db_path_label.setText(self._format_db_label())
+            self.ctx.notify(f"已重命名数据库：{shown}" if on_disk else f"已更新名称：{shown}", "success")
+        except Exception as exc:
+            self._show_err("重命名数据库失败", "重命名数据库时发生错误：", exc)
 
     def _reset_companion_exts(self) -> None:
         self._ext_editor.setPlainText(", ".join(DEFAULT_COMPANION_EXTENSIONS))
@@ -801,7 +779,7 @@ class SettingsView(QWidget):
 
     def _refresh_backups(self) -> None:
         self._backups_dirty = False
-        self._db_path_label.setText(f"当前库：{self.ctx.db.db_path}")
+        self._db_path_label.setText(self._format_db_label())
         self._backup_list.clear()
         try:
             backups = self.ctx.db.list_backups()
