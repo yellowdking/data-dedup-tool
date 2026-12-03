@@ -156,11 +156,13 @@ def test_main_window_init_theme_switch_and_safe_shutdown(isolated_ctx: AppContex
 
         # v2.0.0 WorkspaceSwitcher & zero-emoji vector sidebar navigation
         assert isinstance(win.workspace_switcher, WorkspaceSwitcher)
+        assert win.workspace_switcher.display_name == "默认总库"
         assert not win.workspace_switcher.display_name.endswith(".db")
         ws_menu = win.workspace_switcher.build_menu()
         ws_texts = [a.text() for a in ws_menu.actions() if a.text()]
         assert any("新建数据库" in t for t in ws_texts)
         assert any("打开本地数据库" in t for t in ws_texts)
+        assert any("重命名数据库" in t for t in ws_texts)
 
         forbidden_glyphs = "📚📥📊🔍🧩⚙️🌙☀️📂📋📄📦❌✅✨▶▾"
         assert len(win._nav_buttons) == 6
@@ -548,7 +550,7 @@ def test_compare_view_mode_b_dual_list_coverage_e2e(
         # 1. Load active DB as Base List A and paste ranked Target List B (with ranking noise)
         loaded_count = view.load_db_to_ab_side("A")
         assert loaded_count == 5
-        assert "当前总库" in view._ab_badges["A"].text()
+        assert any(tok in view._ab_badges["A"].text() for tok in ("默认总库", "当前总库"))
 
         target_text = "\n".join(
             [
@@ -921,3 +923,43 @@ def test_app_cli_smoke_test_subprocess(tmp_path: Path) -> None:
     assert result.returncode == 0, f"stdout={result.stdout}\nstderr={result.stderr}"
     combined = (result.stdout or "") + (result.stderr or "")
     assert "sqlite" in combined.lower() or "smoke" in combined.lower()
+
+
+def test_workspace_switcher_custom_names_and_disambiguation(qapp: QApplication, tmp_path: Path) -> None:
+    dir_a = tmp_path / "dir_a"
+    dir_b = tmp_path / "dir_b"
+    dir_a.mkdir()
+    dir_b.mkdir()
+    db_a = dir_a / "work.db"
+    db_b = dir_b / "work.db"
+    db_a.write_bytes(b"")
+    db_b.write_bytes(b"")
+
+    ws = WorkspaceSwitcher(theme="light")
+    try:
+        ws.set_workspace(
+            current_path=db_a,
+            record_count=12,
+            recent_paths=[str(db_a), str(db_b)],
+            current_display_name="共享库",
+            display_names={str(db_a): "共享库", str(db_b): "共享库"},
+        )
+        assert ws.display_name == "共享库"
+        menu = ws.build_menu()
+        texts = [a.text() for a in menu.actions() if a.text()]
+        assert "共享库 · dir_a" in texts
+        assert "共享库 · dir_b" in texts
+        assert all("(" not in t and ")" not in t for t in texts if "共享库" in t)
+        assert "重命名数据库..." in texts
+
+        rename_hits: list[bool] = []
+        ws.rename_database_requested.connect(lambda: rename_hits.append(True))
+        rename_act = next(a for a in menu.actions() if a.text() == "重命名数据库...")
+        rename_act.trigger()
+        assert rename_hits == [True]
+
+        ws.set_display_name("项目库")
+        assert ws.display_name == "项目库"
+    finally:
+        ws.deleteLater()
+        QApplication.processEvents()
