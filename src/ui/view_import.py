@@ -13,11 +13,12 @@ from PySide6.QtWidgets import (
     QProgressBar, QPushButton, QSizePolicy, QTableView, QTabWidget, QVBoxLayout, QWidget,
 )
 
-from src.core.database import DatabaseError, normalize_part_key
+from src.core.database import normalize_part_key
 from src.core.dedup import commit_preview, preview_import
 from src.core.models import DedupPreview, ParseResult, ScannedItem
 from src.core.scanner import SUPPORTED_DOCUMENT_EXTENSIONS, scan_document_file, scan_folder
 from src.ui.app_context import AppContext
+from src.ui.compare_ab_models import _COMPARE_FILE_FILTER as _IMPORT_FILE_FILTER, _repolish, fit_table_to_viewport
 from src.ui.delegates import enhance_table_view, sync_widget_craft_theme
 from src.ui.icons import get_icon, render_icon_pixmap
 from src.ui.table_copy import TableCopyHelper
@@ -25,18 +26,6 @@ from src.ui.table_header import TableHeaderManager
 from src.ui.table_models import PreviewTableModel
 from src.ui.theme import get_palette
 from src.ui.widgets import DropZoneWidget, PageHeaderBar, ScrollableDetailDialog, WorkerThread
-
-_IMPORT_FILE_FILTER = (
-    "支持的文档与清单 (*.txt *.docx *.xlsx *.xlsm *.csv *.tsv *.efu *.log);;"
-    "Word 文档 (*.docx);;Excel 表格 (*.xlsx *.xlsm);;"
-    "文本与 CSV (*.txt *.csv *.tsv *.efu *.log);;所有文件 (*.*)"
-)
-
-
-def _repolish(w: QWidget) -> None:
-    if (st := w.style()) is not None:
-        st.unpolish(w)
-        st.polish(w)
 
 
 def _btn(
@@ -72,13 +61,15 @@ class ImportView(QWidget):
         self._scan_gen: int = 0
         self._cancel_handled_gen: int = -1
         self._is_empty_state: bool = True
+        self._last_batch_id: Optional[int] = None
+        self._last_batch_count: int = 0
 
         theme = self.ctx.config.theme
         self._new_model = PreviewTableModel("new", self, theme=theme)
         self._db_dup_model = PreviewTableModel("db_dup", self, theme=theme)
         self._batch_dup_model = PreviewTableModel("batch_dup", self, theme=theme)
         self._unrec_model = PreviewTableModel("unrecognized", self, theme=theme)
-        self._unrec_model.code_manually_fixed.connect(self._on_manual_fix)
+        self._unrec_model.dataChanged.connect(self._on_unrec_data_changed)
 
         self._header_managers: list[TableHeaderManager] = []
         self._copy_helpers: dict[QTableView, TableCopyHelper] = {}
@@ -87,6 +78,8 @@ class ImportView(QWidget):
         self._apply_view_state(empty=True)
         self._sync_settings()
 
+        if hasattr(self.ctx, "db_about_to_switch"):
+            self.ctx.db_about_to_switch.connect(self.cancel_active_workers)
         self.ctx.db_switched.connect(self._on_db_switched)
         self.ctx.settings_changed.connect(self._sync_settings)
         self.ctx.theme_changed.connect(self.apply_theme)
@@ -99,12 +92,15 @@ class ImportView(QWidget):
         root.setSpacing(0)
 
         self._header = PageHeaderBar("批量导入")
+        self._btn_undo_batch = _btn("撤销本次入库", variant="ghost", compact=True, slot=self._undo_last_batch)
+        self._btn_undo_batch.setVisible(False)
+        self._header.add_action_widget(self._btn_undo_batch)
         self._btn_options = _btn("选项", variant="ghost", compact=True)
         self._options_menu = QMenu(self._btn_options)
         self._options_menu.aboutToShow.connect(self._rebuild_options_menu)
         self._btn_options.setMenu(self._options_menu)
         self._header.add_action_widget(self._btn_options)
-        self._btn_columns = _btn(variant="ghost", icon_only=True, tooltip="自定义当前表显示列与顺序", slot=self._open_active_column_menu)
+        self._btn_columns = _btn(variant="ghost", icon_only=True, tooltip="自定义显示列", slot=self._open_active_column_menu)
         self._header.add_action_widget(self._btn_columns)
         root.addWidget(self._header)
 
@@ -118,13 +114,13 @@ class ImportView(QWidget):
         body_layout.addWidget(self._empty_top_spacer, 1)
 
         self._drop_zone = DropZoneWidget(
-            title="拖入 TXT、Word (.docx)、Excel (.xlsx)、CSV 或文件夹开始批量导入",
-            subtitle="支持多文件与目录递归扫描，先预览去重分类，确认后再写入本地数据库",
+            title="拖入文件或文件夹",
+            subtitle="",
             allow_dirs=True, allowed_exts=set(SUPPORTED_DOCUMENT_EXTENSIONS), icon_name="upload", theme=theme,
         )
         self._drop_zone.paths_dropped.connect(self._on_paths_added)
 
-        self._btn_files = _btn("选择文件 (TXT/Word/Excel/CSV)", variant="primary", slot=self._pick_files)
+        self._btn_files = _btn("选择文件", variant="primary", slot=self._pick_files)
         self._btn_folder = _btn("扫描文件夹", slot=self._pick_folder)
         self._btn_rescan = _btn("重新扫描", compact=True, slot=self._start_scan_worker)
         self._btn_rescan.setEnabled(False)
@@ -138,7 +134,7 @@ class ImportView(QWidget):
         opts_layout.setContentsMargins(0, 2, 0, 0)
         opts_layout.setSpacing(18)
         opts_layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._chk_ignore_companion = QCheckBox("忽略伴随扩展名 (.jpg / .nfo / .srt / .txt 等)")
+        self._chk_ignore_companion = QCheckBox("忽略伴随扩展名")
         self._chk_ignore_companion.setChecked(self.ctx.config.ignore_companion_files)
         self._chk_ignore_companion.toggled.connect(self._on_toggle_companion)
         opts_layout.addWidget(self._chk_ignore_companion)
@@ -164,7 +160,7 @@ class ImportView(QWidget):
         pl = QHBoxLayout(self._progress_strip)
         pl.setContentsMargins(12, 6, 12, 6)
         pl.setSpacing(10)
-        self._progress_status = QLabel("正在后台扫描并解析...")
+        self._progress_status = QLabel("正在扫描...")
         self._progress_status.setProperty("role", "subtitle")
         pl.addWidget(self._progress_status, 1)
         self._progress_bar = QProgressBar()
@@ -193,7 +189,7 @@ class ImportView(QWidget):
         self._unrec_hint_icon = QLabel()
         self._unrec_hint_icon.setFixedSize(16, 16)
         hr.addWidget(self._unrec_hint_icon, 0, Qt.AlignmentFlag.AlignVCenter)
-        hl = QLabel("双击第一列可直接手动修正标准编码（例如 PRJ-0042），提交前自动复核重复项。")
+        hl = QLabel("双击第一列可手动修正编码")
         hl.setProperty("role", "subtitle")
         hr.addWidget(hl, 1)
         ul.addLayout(hr)
@@ -214,7 +210,7 @@ class ImportView(QWidget):
         self._fixed_count_label.setProperty("badge", "accent")
         self._fixed_count_label.setVisible(False)
         ab.addWidget(self._fixed_count_label)
-        self._btn_commit_all = _btn("全部入库（含重复项）", variant="outline", slot=lambda: self._commit(True))
+        self._btn_commit_all = _btn("全部入库", variant="outline", slot=lambda: self._commit(True))
         self._btn_commit_all.setEnabled(False)
         ab.addWidget(self._btn_commit_all)
         self._btn_commit_new = _btn("仅入库新增", variant="primary", slot=lambda: self._commit(False))
@@ -265,14 +261,14 @@ class ImportView(QWidget):
 
         if empty:
             self._drop_zone.set_compact(False)
-            self._btn_files.setText("选择文件 (TXT/Word/Excel/CSV)")
+            self._btn_files.setText("选择文件")
             self._btn_files.setProperty("variant", "primary")
             self._btn_files.setProperty("compact", False)
             self._btn_folder.setProperty("compact", False)
             self._header.set_subtitle("")
         else:
             self._drop_zone.set_compact(True, summary_text=self._build_compact_queue_text())
-            self._btn_files.setText("继续添加文件")
+            self._btn_files.setText("添加文件")
             self._btn_files.setProperty("variant", "")
             self._btn_files.setProperty("compact", True)
             self._btn_folder.setProperty("compact", True)
@@ -288,20 +284,8 @@ class ImportView(QWidget):
         QTimer.singleShot(0, self._fit_active_table_to_viewport)
 
     def _fit_active_table_to_viewport(self) -> None:
-        if self._is_empty_state or (tv := self._active_table()) is None:
-            return
-        mgr = getattr(tv, "_table_header_manager", None)
-        if not isinstance(mgr, TableHeaderManager) or not mgr._table_id or mgr._table_id in self.ctx.config.table_layouts or tv.viewport().width() <= 200:
-            return
-        hdr = tv.horizontalHeader()
-        hdr.blockSignals(True)
-        try:
-            for c, sp in enumerate(mgr._columns):
-                if not hdr.isSectionHidden(c):
-                    tv.setColumnWidth(c, sp.default_width)
-            mgr._distribute_spare_width(len(mgr._columns))
-        finally:
-            hdr.blockSignals(False)
+        if not self._is_empty_state:
+            fit_table_to_viewport(self._active_table(), self.ctx)
 
     def showEvent(self, event: Any) -> None:
         super().showEvent(event)
@@ -321,12 +305,16 @@ class ImportView(QWidget):
         preview = "、".join(names[:3]) + (f" 等共 {count} 个" if count > 3 else "")
         return f"已选 {count} 个源 · {preview}"
 
-    def shutdown(self) -> None:
+    def cancel_active_workers(self) -> None:
         self._scan_gen += 1
         for attr in ("_worker", "_commit_worker"):
             if (worker := getattr(self, attr, None)) is not None:
                 worker.safe_stop()
                 setattr(self, attr, None)
+        self._set_busy(False)
+
+    def shutdown(self) -> None:
+        self.cancel_active_workers()
         for mgr in self._header_managers:
             mgr.flush()
 
@@ -353,7 +341,7 @@ class ImportView(QWidget):
         menu = self._options_menu
         menu.clear()
         for text, chk, show in (
-            ("忽略伴随扩展名 (.jpg / .nfo / .srt / .txt 等)", self._chk_ignore_companion, True),
+            ("忽略伴随扩展名", self._chk_ignore_companion, True),
             ("疑似分集随新增一并入库", self._chk_include_multipart, bool(self.ctx.config.show_advanced_fields)),
         ):
             if show:
@@ -401,7 +389,10 @@ class ImportView(QWidget):
     def _on_db_switched(self, _db_path: str) -> None:
         if self._is_worker_running(self._worker):
             self._cancel_worker(silent=True)
-        self._invalidate_preview("数据库已切换，当前预演结果已失效 — 请点击「重新扫描」针对新库重新比对" if self._queued_paths else "")
+        self._last_batch_id = None
+        self._last_batch_count = 0
+        self._btn_undo_batch.setVisible(False)
+        self._invalidate_preview("数据库已切换，请重新扫描" if self._queued_paths else "")
 
     def _invalidate_preview(self, reason: str = "") -> None:
         self._current_preview = None
@@ -432,6 +423,7 @@ class ImportView(QWidget):
         for b in (self._btn_files, self._btn_folder, self._btn_clear):
             b.setEnabled(not busy)
         self._btn_rescan.setEnabled((not busy) and bool(self._queued_paths))
+        self._btn_undo_batch.setEnabled((not busy) and self._last_batch_id is not None)
         if busy:
             self._btn_commit_new.setEnabled(False)
             self._btn_commit_all.setEnabled(False)
@@ -461,13 +453,13 @@ class ImportView(QWidget):
             pass
 
     def _pick_files(self) -> None:
-        paths, _ = QFileDialog.getOpenFileNames(self, "选择要导入的文件（支持多选）", self.ctx.config.default_import_dir or str(Path.home()), _IMPORT_FILE_FILTER)
+        paths, _ = QFileDialog.getOpenFileNames(self, "选择文件", self.ctx.config.default_import_dir or str(Path.home()), _IMPORT_FILE_FILTER)
         if paths:
             self._save_import_dir(str(Path(paths[0]).parent))
             self._on_paths_added(paths)
 
     def _pick_folder(self) -> None:
-        folder = QFileDialog.getExistingDirectory(self, "选择要递归扫描的本地文件夹", self.ctx.config.default_import_dir or str(Path.home()))
+        folder = QFileDialog.getExistingDirectory(self, "选择文件夹", self.ctx.config.default_import_dir or str(Path.home()))
         if folder:
             self._save_import_dir(folder)
             self._on_paths_added([folder])
@@ -512,7 +504,7 @@ class ImportView(QWidget):
         self._progress_bar.setRange(0, 0)
         self._progress_bar.setValue(0)
         self._set_busy(True, cancellable=True)
-        msg = f"正在后台扫描并解析 {len(paths_copy)} 个来源，请稍候..."
+        msg = f"正在扫描 {len(paths_copy)} 个来源..."
         self._progress_status.setText(msg)
         self._summary_label.setText(msg)
 
@@ -531,25 +523,25 @@ class ImportView(QWidget):
                     _prog(0, 0, f"扫描目录 ({idx}/{tot}): {p.name}...")
                     scanned.extend(scan_folder(
                         p, recursive=True, companion_extensions=comp_exts, cancel_check=_cancelled,
-                        progress_callback=lambda cnt, fn, i=idx, ts=tot: _prog(0, 0, f"扫描目录 ({i}/{ts})：已发现 {cnt:,} ({fn})"),
+                        progress_callback=lambda cnt, fn, i=idx, ts=tot: _prog(0, 0, f"扫描 ({i}/{ts})：{cnt:,} ({fn})"),
                     ))
                 elif p.is_file():
-                    _prog(idx - 1, tot, f"读取文件 ({idx}/{tot}): {p.name}...")
+                    _prog(idx - 1, tot, f"读取 ({idx}/{tot}): {p.name}...")
                     scanned.extend(scan_document_file(p, companion_extensions=comp_exts))
-                    _prog(idx, tot, f"已读取 ({idx}/{tot}): {p.name}")
+                    _prog(idx, tot, f"已读 ({idx}/{tot}): {p.name}")
             if _cancelled():
                 return None
             total_scanned = len(scanned)
             skipped = sum(1 for s in scanned if s.is_companion) if ignore_comp else 0
             if total_scanned:
-                _prog(0, total_scanned, f"正在解析 {total_scanned:,} 条编码...")
+                _prog(0, total_scanned, f"解析 {total_scanned:,} 条...")
             parsed = self.ctx.parser.parse_items(
                 scanned, ignore_companions=ignore_comp, companion_extensions=comp_exts,
-                progress_callback=lambda c, t: _prog(c, t, f"解析编码 ({c:,}/{t:,})..."), cancel_check=_cancelled,
+                progress_callback=lambda c, t: _prog(c, t, f"解析 ({c:,}/{t:,})..."), cancel_check=_cancelled,
             )
             if _cancelled():
                 return None
-            _prog(0, 0, f"比对数据库 ({len(parsed):,} 条)...")
+            _prog(0, 0, f"比对中 ({len(parsed):,})...")
             return preview_import(parsed, self.ctx.db, skipped_companions=skipped, total_scanned=total_scanned)
 
         w = WorkerThread(_task, parent=self)
@@ -585,7 +577,7 @@ class ImportView(QWidget):
             return
         self._cancel_handled_gen = gen
         self._set_busy(False)
-        self._summary_label.setText("已取消后台扫描 — 可点击「重新扫描」继续或清空队列")
+        self._summary_label.setText("已取消扫描")
         self.ctx.notify("已取消扫描解析", "info")
 
     def _on_scan_finished(self, gen: int, preview: Optional[DedupPreview], expected_db: str) -> None:
@@ -595,8 +587,8 @@ class ImportView(QWidget):
         if preview is None:
             self._on_scan_cancelled(gen)
         elif str(self.ctx.db.db_path) != expected_db:
-            self._invalidate_preview("扫描期间数据库已切换，预演结果已丢弃 — 请点击「重新扫描」")
-            self.ctx.notify("数据库已切换，请重新扫描预演", "warning")
+            self._invalidate_preview("数据库已切换，请重新扫描")
+            self.ctx.notify("数据库已切换，请重新扫描", "warning")
         else:
             self._preview_db_path = expected_db
             self.load_preview(preview)
@@ -619,8 +611,10 @@ class ImportView(QWidget):
             self._on_scan_cancelled(gen)
 
     def _update_preview_summary(self, preview: DedupPreview) -> None:
-        cnt = len(preview.new_items) + len(preview.possible_multiparts)
-        for idx, txt in enumerate((f"新增待入库 ({cnt})", f"库内重复 ({len(preview.db_duplicates)})", f"批内重复 ({len(preview.batch_duplicates)})", f"未识别与待确认 ({len(preview.unrecognized)})")):
+        fixed_cnt = len(self._manually_fixed_items())
+        cnt = len(preview.new_items) + len(preview.possible_multiparts) + fixed_cnt
+        unrec_cnt = max(0, len(preview.unrecognized) - fixed_cnt)
+        for idx, txt in enumerate((f"新增待入库 ({cnt})", f"库内重复 ({len(preview.db_duplicates)})", f"批内重复 ({len(preview.batch_duplicates)})", f"未识别与待确认 ({unrec_cnt})")):
             self._tabs.setTabText(idx, txt)
         parts = [f"共扫描 {preview.total_scanned:,} 条"]
         if preview.skipped_companions:
@@ -628,7 +622,7 @@ class ImportView(QWidget):
         parts.append(f"新增 {cnt:,}")
         if self.ctx.config.show_advanced_fields and preview.possible_multiparts:
             parts.append(f"含分集 {len(preview.possible_multiparts):,}")
-        parts.extend((f"库内重复 {len(preview.db_duplicates):,}", f"批内重复 {len(preview.batch_duplicates):,}", f"未识别 {len(preview.unrecognized):,}"))
+        parts.extend((f"库内重复 {len(preview.db_duplicates):,}", f"批内重复 {len(preview.batch_duplicates):,}", f"未识别 {unrec_cnt:,}"))
         self._summary_label.setText(" · ".join(parts))
         self._header.set_metrics([f"新增 {cnt:,}", f"重复 {len(preview.db_duplicates) + len(preview.batch_duplicates):,}"])
 
@@ -644,10 +638,17 @@ class ImportView(QWidget):
         self._update_preview_summary(preview)
         self._refresh_commit_buttons()
         self._schedule_column_fit()
-        self.ctx.notify("批量导入预演完成，请确认后点击入库", "success")
+        self.ctx.notify("预演完成", "success")
+
+    def _on_unrec_data_changed(self, _tl: Any = None, _br: Any = None, roles: Any = None) -> None:
+        if roles and not any(r in roles for r in (Qt.ItemDataRole.DisplayRole, Qt.ItemDataRole.EditRole)):
+            return
+        if self._current_preview is not None:
+            self._update_preview_summary(self._current_preview)
+        self._refresh_commit_buttons()
 
     def _on_manual_fix(self, _row: int, _code: str) -> None:
-        self._refresh_commit_buttons()
+        self._on_unrec_data_changed()
 
     def _manually_fixed_items(self) -> list[ParseResult]:
         return [it for it in self._current_preview.unrecognized if it.recognized and it.canonical_code.strip()] if self._current_preview else []
@@ -714,24 +715,24 @@ class ImportView(QWidget):
         if not self._current_preview:
             return
         if self._is_worker_running(self._worker) or self._is_worker_running(self._commit_worker):
-            self.ctx.notify("后台任务执行中，请稍候...", "warning")
+            self.ctx.notify("后台任务执行中", "warning")
             return
         if self._preview_db_path and self._preview_db_path != str(self.ctx.db.db_path):
-            self._invalidate_preview("数据库已切换，请先点击「重新扫描」再入库")
-            self.ctx.notify("当前预演不属于已打开的数据库，请重新扫描预演", "warning")
+            self._invalidate_preview("数据库已切换，请重新扫描")
+            self.ctx.notify("数据库已切换，请重新扫描", "warning")
             return
 
         preview, include_mp, fixed = self._current_preview, self._include_multiparts_enabled(), self._manually_fixed_items()
         if not include_duplicates and fixed:
             try:
                 clean, skipped = self._filter_duplicate_manual_fixes(preview, fixed, include_mp)
-            except (DatabaseError, OSError, Exception) as exc:
-                ScrollableDetailDialog("查重复核失败", "复核手动修正编码时发生数据库错误：", str(exc), parent=self).exec()
+            except Exception as exc:
+                ScrollableDetailDialog("复核失败", "数据库错误：", str(exc), parent=self).exec()
                 return
             if skipped:
                 dlg = ScrollableDetailDialog(
-                    title="手动修正项包含重复编码",
-                    summary=f"检测到 {len(skipped)} 条手动修正记录已存在。点击「跳过重复并入库」仅入库其余新增项（有效修正 {len(clean)} 条）：",
+                    title="包含重复编码",
+                    summary=f"{len(skipped)} 条已存在，点击跳过并入库其余 {len(clean)} 条：",
                     detail_text="\n".join(skipped), confirm_mode=True, confirm_label="跳过重复并入库", danger=False, parent=self,
                 )
                 if dlg.exec() != ScrollableDetailDialog.DialogCode.Accepted:
@@ -741,31 +742,62 @@ class ImportView(QWidget):
         names = [Path(p).name for p in self._queued_paths]
         source_label = ", ".join(names[:3]) + (" 等" if len(names) > 3 else "")
         source_type = self._infer_source_type(self._queued_paths)
+        expected_db = str(self.ctx.db.db_path)
         self._progress_bar.setRange(0, 0)
         self._set_busy(True, cancellable=False)
-        self._progress_status.setText("正在后台写入数据库，请稍候...")
-        self._summary_label.setText("正在后台写入数据库，请稍候...")
+        self._progress_status.setText("正在写入数据库...")
+        self._summary_label.setText("正在写入数据库...")
 
-        def _task() -> int:
-            saved, _ = commit_preview(
+        def _task() -> tuple[int, Optional[int]]:
+            saved, batch = commit_preview(
                 preview, self.ctx.db, include_multiparts=include_mp,
                 include_db_duplicates=include_duplicates, include_batch_duplicates=include_duplicates,
                 extra_items=fixed, source_name=source_label or "批量导入", source_type=source_type,
             )
-            return len(saved)
+            return len(saved), batch.id
 
         w = WorkerThread(_task, parent=self)
         self._commit_worker = w
-        w.succeeded.connect(self._on_commit_succeeded)
+        w.succeeded.connect(lambda res, dbp=expected_db: self._on_commit_succeeded(res, dbp))
         w.failed.connect(self._on_commit_failed)
         w.finished.connect(lambda wk=w: self._on_commit_finished(wk))
         w.start()
 
-    def _on_commit_succeeded(self, saved_count: int) -> None:
+    def _on_commit_succeeded(self, result: Any, expected_db: str) -> None:
         self._set_busy(False)
+        saved_count, batch_id = result if isinstance(result, tuple) else (int(result), None)
+        if str(self.ctx.db.db_path) != expected_db:
+            self._last_batch_id = None
+            self._last_batch_count = 0
+            self._btn_undo_batch.setVisible(False)
+            self._clear_all()
+            return
+        if saved_count > 0 and batch_id is not None:
+            self._last_batch_id = int(batch_id)
+            self._last_batch_count = int(saved_count)
+            self._btn_undo_batch.setVisible(True)
+            self._btn_undo_batch.setEnabled(True)
+        else:
+            self._last_batch_id = None
+            self._last_batch_count = 0
+            self._btn_undo_batch.setVisible(False)
         self.ctx.notify(f"成功入库 {saved_count:,} 条记录", "success")
         self._clear_all()
         self.ctx.data_changed.emit()
+
+    def _undo_last_batch(self) -> None:
+        if self._last_batch_id is None or self._is_worker_running(self._worker) or self._is_worker_running(self._commit_worker):
+            return
+        batch_id = self._last_batch_id
+        try:
+            deleted = self.ctx.undo_batch(batch_id)
+        except Exception as exc:
+            ScrollableDetailDialog("撤销失败", "撤销本次入库时发生错误：", str(exc), parent=self).exec()
+            return
+        self._last_batch_id = None
+        self._last_batch_count = 0
+        self._btn_undo_batch.setVisible(False)
+        self.ctx.notify(f"已撤销本次入库（移除 {deleted:,} 条）", "info")
 
     def _on_commit_failed(self, detail: str) -> None:
         self._set_busy(False)
