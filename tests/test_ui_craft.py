@@ -23,6 +23,7 @@ from PySide6.QtCore import QAbstractTableModel, QEvent, QModelIndex, QPointF, QR
 from PySide6.QtGui import QColor, QImage, QMouseEvent, QPainter, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
+    QSpinBox,
     QStyle,
     QStyleOption,
     QStyleOptionHeader,
@@ -39,6 +40,7 @@ from src.ui.delegates import (
     ROLE_GROUP_HEADER,
     ModernItemDelegate,
     SlimScrollBar,
+    apply_table_density,
     enhance_table_view,
     sync_widget_craft_theme,
 )
@@ -53,7 +55,16 @@ from src.ui.icons import (
 )
 from src.ui.proxy_style import AppProxyStyle
 from src.ui.table_models import DuplicateTableModel
-from src.ui.theme import build_stylesheet, get_mono_font, get_palette, get_ui_font
+from src.ui.theme import (
+    build_stylesheet,
+    get_active_density,
+    get_active_preset,
+    get_mono_font,
+    get_palette,
+    get_table_row_height,
+    get_ui_font,
+    set_active_appearance,
+)
 from src.ui import win32_style
 
 
@@ -64,6 +75,13 @@ def qapp() -> QApplication:
         app = QApplication(["pytest-ui-craft", "-platform", "offscreen"])
     assert isinstance(app, QApplication)
     return app
+
+
+@pytest.fixture(autouse=True)
+def _reset_appearance_state():
+    set_active_appearance("linear", "comfortable")
+    yield
+    set_active_appearance("linear", "comfortable")
 
 
 def _count_non_transparent_pixels(img: QImage) -> int:
@@ -210,8 +228,8 @@ def test_vector_icons_all_render_1x_2x_and_brand_mark(qapp: QApplication) -> Non
 
 
 def test_option_b_theme_and_app_proxy_style_primitives(qapp: QApplication) -> None:
-    light = get_palette("light")
-    dark = get_palette("dark")
+    light = get_palette("light", preset="linear")
+    dark = get_palette("dark", preset="linear")
     # Monochrome Ink (Light) vs Ivory (Dark) primary CTAs
     assert light["cta_bg"] == "#18181B" and light["cta_text"] == "#FFFFFF"
     assert dark["cta_bg"] == "#F4F4F5" and dark["cta_text"] == "#09090B"
@@ -709,3 +727,191 @@ def test_icons_cache_hit_and_custom_color_variants(qapp: QApplication) -> None:
     ico_disabled = get_icon("copy", size=16, color="#18181B", disabled_color="#A1A1AA", dpr=2.0)
     assert not ico_disabled.isNull()
     assert ico_disabled is not ico1
+
+
+def _contrast_ratio(hex_a: str, hex_b: str) -> float:
+    def _lum(hx: str) -> float:
+        h = hx.lstrip("#")
+        ch = [int(h[i : i + 2], 16) / 255.0 for i in (0, 2, 4)]
+        lin = [v / 12.92 if v <= 0.03928 else ((v + 0.055) / 1.055) ** 2.4 for v in ch]
+        return 0.2126 * lin[0] + 0.7152 * lin[1] + 0.0722 * lin[2]
+
+    la, lb = _lum(hex_a), _lum(hex_b)
+    return (max(la, lb) + 0.05) / (min(la, lb) + 0.05)
+
+
+def test_hidden_col0_hover_narrow_badge_copy_and_persistent_copied_token(
+    qapp: QApplication,
+) -> None:
+    class _SortableModel(QAbstractTableModel):
+        def __init__(self) -> None:
+            super().__init__()
+            self._rows = [
+                ("AAA-001", "已包含", f"file_{i}.mp4") if i == 0 else (f"COD-{i:03d}", "缺失", f"file_{i}.mp4")
+                for i in range(12)
+            ]
+
+        def rowCount(self, parent: QModelIndex = QModelIndex()) -> int:
+            return 0 if parent.isValid() else len(self._rows)
+
+        def columnCount(self, parent: QModelIndex = QModelIndex()) -> int:
+            return 0 if parent.isValid() else 3
+
+        def data(self, index: QModelIndex, role: int = Qt.ItemDataRole.DisplayRole) -> Any:
+            if not index.isValid():
+                return None
+            code, status, fname = self._rows[index.row()]
+            if role == Qt.ItemDataRole.DisplayRole:
+                return (code, status, fname)[index.column()]
+            if role == ROLE_COPY_TEXT and index.column() in (0, 1):
+                return code
+            if role == ROLE_BADGE and index.column() == 1:
+                return (status, "success")
+            return None
+
+        def removeRow(self, row: int, parent: QModelIndex = QModelIndex()) -> bool:
+            self.beginRemoveRows(parent, row, row)
+            self._rows.pop(row)
+            self.endRemoveRows()
+            return True
+
+    model = _SortableModel()
+    tv = QTableView()
+    tv.resize(260, 180)
+    tv.setModel(model)
+    copied: list[str] = []
+    try:
+        delegate = enhance_table_view(tv, theme="light", on_code_copied=copied.append)
+        ctrl = getattr(tv, "_craft_controller")
+        tv.setColumnWidth(0, 90)
+        tv.setColumnWidth(1, 100)
+        tv.setColumnWidth(2, 220)
+        tv.setColumnHidden(0, True)
+        tv.show()
+        QApplication.processEvents()
+
+        # Hidden col 0 -> _row_visual_rect must use visible col 1 and span viewport width
+        row_rect = ctrl._row_visual_rect(1, QModelIndex())
+        assert row_rect.isValid() and row_rect.width() == tv.viewport().width()
+
+        # Hover over row 1, col 1 (has BOTH ROLE_BADGE and ROLE_COPY_TEXT)
+        idx_badge = model.index(1, 1)
+        badge_cell = tv.visualRect(idx_badge)
+        assert delegate.copy_button_rect(badge_cell, idx_badge) == QRect()
+        assert delegate.copy_button_rect(QRect(0, 0, 40, 36)) == QRect()
+
+        # Viewport clamping on cell extending past viewport right edge
+        wide_rect = QRect(140, 0, 220, 36)
+        clamped_btn = delegate.copy_button_rect(wide_rect)
+        assert clamped_btn.isValid()
+        assert clamped_btn.right() <= tv.viewport().rect().right()
+
+        # Hover on col 2 (no badge), then scroll via vertical scrollbar -> hover row updates!
+        vp = tv.viewport()
+        pt = QPointF(tv.visualRect(model.index(1, 2)).center())
+        QApplication.sendEvent(
+            vp,
+            QMouseEvent(
+                QEvent.Type.MouseMove, pt, vp.mapToGlobal(pt),
+                Qt.MouseButton.NoButton, Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier,
+            ),
+        )
+        assert delegate._hovered_row == 1
+        tv.verticalScrollBar().setValue(72)
+        QApplication.processEvents()
+        assert delegate._hovered_row > 1
+
+        # Clicking badge cell right-edge must NOT trigger copy even with ROLE_COPY_TEXT
+        b_pt = QPointF(float(badge_cell.right() - 10), float(badge_cell.center().y()))
+        QApplication.sendEvent(
+            vp,
+            QMouseEvent(
+                QEvent.Type.MouseButtonPress, b_pt, vp.mapToGlobal(b_pt),
+                Qt.MouseButton.LeftButton, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier,
+            ),
+        )
+        QApplication.sendEvent(
+            vp,
+            QMouseEvent(
+                QEvent.Type.MouseButtonRelease, b_pt, vp.mapToGlobal(b_pt),
+                Qt.MouseButton.LeftButton, Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier,
+            ),
+        )
+        assert copied == []
+
+        # QPersistentModelIndex copied token invalidates cleanly when row 0 is deleted
+        idx0 = model.index(0, 2)
+        delegate._copy_columns = {2}
+        assert delegate.trigger_copy(idx0) is True
+        assert delegate._is_recently_copied(model.index(0, 2)) is True
+        model.removeRow(0)
+        assert delegate._is_recently_copied(model.index(0, 2)) is False
+    finally:
+        tv.close()
+        tv.deleteLater()
+        QApplication.processEvents()
+
+
+def test_fluent_preset_compact_density_disabled_contrast_and_spinbox(
+    qapp: QApplication,
+) -> None:
+    try:
+        set_active_appearance("fluent", "compact")
+        assert get_active_preset() == "fluent"
+        assert get_active_density() == "compact"
+        assert get_table_row_height() == 30
+        assert get_table_row_height("comfortable") == 36
+        assert get_palette("light")["accent"] != get_palette("light", preset="linear")["accent"]
+        assert get_palette("dark")["accent"] != get_palette("dark", preset="linear")["accent"]
+        assert "padding: 2px 8px" in build_stylesheet("light")
+
+        for preset in ("linear", "fluent"):
+            for theme in ("light", "dark"):
+                p = get_palette(theme, preset=preset)
+                assert _contrast_ratio(p["ctrl_disabled_border"], p["btn_disabled_bg"]) >= 2.2
+                assert _contrast_ratio(p["ctrl_disabled_glyph"], p["btn_disabled_bg"]) >= 2.2
+
+        # Non-square chevron scaling stays bounded within narrow width (10x24)
+        style = AppProxyStyle(theme="light", base_style="Fusion")
+        narrow_img = QImage(20, 32, QImage.Format.Format_ARGB32)
+        narrow_img.fill(Qt.GlobalColor.transparent)
+        opt = QStyleOption()
+        opt.rect = QRect(5, 4, 10, 24)
+        opt.state = QStyle.StateFlag.State_Enabled
+        painter = QPainter(narrow_img)
+        try:
+            style.drawPrimitive(QStyle.PrimitiveElement.PE_IndicatorArrowDown, opt, painter, None)
+        finally:
+            painter.end()
+        for y in range(narrow_img.height()):
+            assert narrow_img.pixelColor(0, y).alpha() == 0
+            assert narrow_img.pixelColor(19, y).alpha() == 0
+
+        # QSpinBox renders cleanly with zero #555555 right-edge artifact
+        sb = QSpinBox()
+        sb.setStyle(style)
+        sb.setStyleSheet(build_stylesheet("light"))
+        sb.resize(120, 32)
+        sb.setValue(42)
+        sb.show()
+        sb_img = QImage(120, 32, QImage.Format.Format_ARGB32)
+        sb_img.fill(Qt.GlobalColor.white)
+        sb.render(sb_img)
+        for y in range(sb_img.height()):
+            for x in range(104, 120):
+                assert sb_img.pixelColor(x, y).name() != "#555555"
+        sb.close()
+        sb.deleteLater()
+
+        # apply_table_density updates row height live
+        tv = QTableView()
+        enhance_table_view(tv, theme="light")
+        assert tv.verticalHeader().defaultSectionSize() == 30
+        apply_table_density(tv, "comfortable")
+        assert tv.verticalHeader().defaultSectionSize() == 36
+        apply_table_density(tv, "compact")
+        assert tv.verticalHeader().defaultSectionSize() == 30
+        tv.deleteLater()
+    finally:
+        set_active_appearance("linear", "comfortable")
+        QApplication.processEvents()
