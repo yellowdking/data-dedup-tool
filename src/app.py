@@ -32,11 +32,14 @@ from PySide6.QtWidgets import QApplication
 
 from src.core.config import APP_NAME, ConfigManager
 from src.ui.app_context import AppContext
-from src.ui.delegates import sync_widget_craft_theme
 from src.ui.icon_gen import ensure_app_icon
 from src.ui.main_window import MainWindow
-from src.ui.proxy_style import install_app_style, sync_app_style_theme
-from src.ui.theme import build_stylesheet, get_ui_font
+from src.ui.proxy_style import (
+    install_app_style,
+    sync_app_palette_and_popups,
+    sync_app_style_theme,
+)
+from src.ui.theme import get_ui_font, set_active_appearance
 from src.ui.widgets import ScrollableDetailDialog
 from src.ui.win32_style import install_win32_window_styler, sync_win32_theme
 
@@ -256,18 +259,27 @@ def _acquire_single_instance_lock(data_dir: Path) -> Optional[QLockFile]:
 
 
 def _sync_global_craft_theme(theme: str) -> None:
-    """Keep AppProxyStyle, Win32 DWM titlebars, and craft delegates/scrollbars in sync."""
+    """Keep AppProxyStyle, native QPalette/popups, and Win32 DWM titlebars in sync."""
     norm = "dark" if theme == "dark" else "light"
     sync_app_style_theme(norm)
+    app = QApplication.instance()
+    if isinstance(app, QApplication):
+        sync_app_palette_and_popups(app, norm)
     sync_win32_theme(norm)
-    sync_widget_craft_theme(None, norm)
 
 
-def _configure_app_craft(app: QApplication, theme: str = "light") -> None:
-    """Install deterministic Fusion proxy style, refined font stack, and DWM styler."""
+def _configure_app_craft(
+    app: QApplication,
+    theme: str = "light",
+    *,
+    preset: Optional[str] = None,
+    density: Optional[str] = None,
+) -> None:
+    """Install Fusion proxy style, refined font, native QPalette, popup & DWM stylers."""
     norm = "dark" if theme == "dark" else "light"
     install_app_style(app, theme=norm)
     app.setFont(get_ui_font(9.5))
+    sync_app_palette_and_popups(app, norm, preset=preset, density=density)
     install_win32_window_styler(app, theme=norm)
 
 
@@ -330,8 +342,15 @@ def _run_smoke_test(
             cfg_mgr.config.theme = theme_arg
         cfg_mgr.save()
 
+        set_active_appearance(cfg_mgr.config.ui_preset, cfg_mgr.config.table_density)
+        _configure_app_craft(
+            app,
+            theme=cfg_mgr.config.theme,
+            preset=cfg_mgr.config.ui_preset,
+            density=cfg_mgr.config.table_density,
+        )
+
         ctx = AppContext(config_manager=cfg_mgr)
-        _sync_global_craft_theme(ctx.config.theme)
         ctx.theme_changed.connect(_sync_global_craft_theme)
         window = MainWindow(ctx)
         app.processEvents()
@@ -393,9 +412,6 @@ def main(argv: Optional[list[str]] = None) -> int:
     app.setApplicationName(APP_NAME)
     app.setOrganizationName("DataDedupTool")
 
-    initial_theme = args.theme if args.theme in ("light", "dark") else "light"
-    _configure_app_craft(app, theme=initial_theme)
-
     _attach_qt_crash_bridge(app)
 
     # Generate app.ico automatically in non-frozen source runs if missing
@@ -418,16 +434,13 @@ def main(argv: Optional[list[str]] = None) -> int:
     _configure_crash_logging(cfg_mgr.data_dir)
 
     effective_theme = args.theme if args.theme in ("light", "dark") else cfg_mgr.config.theme
-    try:
-        from src.ui import theme as _theme_mod
-
-        set_appearance_fn = getattr(_theme_mod, "set_active_appearance", None)
-        if callable(set_appearance_fn):
-            set_appearance_fn(cfg_mgr.config.ui_preset, cfg_mgr.config.table_density)
-    except Exception:
-        pass
-    _sync_global_craft_theme(effective_theme)
-    app.setStyleSheet(build_stylesheet(effective_theme))
+    set_active_appearance(cfg_mgr.config.ui_preset, cfg_mgr.config.table_density)
+    _configure_app_craft(
+        app,
+        theme=effective_theme,
+        preset=cfg_mgr.config.ui_preset,
+        density=cfg_mgr.config.table_density,
+    )
 
     instance_lock = _acquire_single_instance_lock(cfg_mgr.data_dir)
     if instance_lock is None:

@@ -39,6 +39,7 @@ SWP_NOACTIVATE: int = 0x0010
 SWP_FRAMECHANGED: int = 0x0020
 
 _STYLER_ATTR = "_win32_window_styler"
+_DWM_THEME_PROP = "_win32_dwm_theme"
 _DWMAPI_CACHE: Optional[object] = None
 _USER32_CACHE: Optional[object] = None
 
@@ -214,6 +215,7 @@ def apply_win32_window_theme(
                 0,
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
             )
+        widget.setProperty(_DWM_THEME_PROP, norm_theme)
         return True
     except Exception:
         return False
@@ -250,9 +252,13 @@ class Win32WindowStyler(QObject):
     def eventFilter(self, watched: QObject, event: QEvent) -> bool:
         try:
             ev_type = event.type()
-            if ev_type in (QEvent.Type.Show, QEvent.Type.WinIdChange):
+            if ev_type == QEvent.Type.WinIdChange:
                 if isinstance(watched, QWidget) and _is_styleable_window(watched):
                     apply_win32_window_theme(watched, self._theme)
+            elif ev_type == QEvent.Type.Show:
+                if isinstance(watched, QWidget) and _is_styleable_window(watched):
+                    if watched.property(_DWM_THEME_PROP) != self._theme:
+                        apply_win32_window_theme(watched, self._theme)
         except RuntimeError:
             return False
         return False
