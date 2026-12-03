@@ -75,13 +75,13 @@ def _validate_custom_regex_safe(pattern: str) -> tuple[bool, str]:
     if not ok:
         return False, err
     if _RE_NESTED_QUANTIFIER.search(pattern):
-        return False, "检测到嵌套量词（如 (a+)+），存在回溯卡顿风险，请改写为非嵌套正则"
+        return False, "正则表达式存在回溯风险，请简化量词"
     try:
         compiled = re.compile(pattern, re.IGNORECASE)
     except re.error as exc:
         return False, f"正则表达式语法错误: {exc}"
     if compiled.search("") is not None:
-        return False, "正则表达式不能匹配空字符串（如 a*、.*），请至少要求匹配 1 个有效字符"
+        return False, "正则表达式不能匹配空字符串"
     return True, ""
 
 
@@ -146,24 +146,23 @@ class RuleEditorDialog(QDialog):
 
         self._template = QLineEdit(rule.format_template if rule else "")
         self._template.setProperty("mono", True)
-        self._template.setPlaceholderText("可选，例如：{1}-{2}（留空则自动拼接捕获组）")
+        self._template.setPlaceholderText("可选，例如：{1}-{2}")
         self._template.textChanged.connect(lambda _: self._validate_timer.start())
         form.addRow("格式化模板：", self._template)
 
         self._priority = QSpinBox()
         self._priority.setRange(1, 99)
         self._priority.setValue(rule.priority if rule else 5)
-        self._priority.setToolTip("数字越小优先级越高（自定义规则默认 5，优先于内置规则 10~70）")
-        form.addRow("优先级 (1-99)：", self._priority)
+        form.addRow("优先级：", self._priority)
 
         self._desc = QLineEdit(rule.description if rule else "")
-        self._desc.setPlaceholderText("规则说明（可选）")
+        self._desc.setPlaceholderText("可选")
         form.addRow("说明：", self._desc)
 
         self._example = QLineEdit(rule.example if rule else "")
-        self._example.setPlaceholderText("测试样例，例如：PRJ_0042_4K.mkv")
+        self._example.setPlaceholderText("例如：PRJ_0042_4K.mkv")
         self._example.textChanged.connect(lambda _: self._validate_timer.start())
-        form.addRow("实时测试样例：", self._example)
+        form.addRow("测试样例：", self._example)
         layout.addLayout(form)
 
         # Vector status icon + neutral validation text (zero raw emojis)
@@ -178,7 +177,7 @@ class RuleEditorDialog(QDialog):
         self._validation_icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
         val_row.addWidget(self._validation_icon, 0, Qt.AlignmentFlag.AlignTop)
 
-        self._validation_label = QLabel("输入正则表达式与测试样例可即时验证匹配效果（按清洗后文本匹配）")
+        self._validation_label = QLabel("请输入正则表达式与测试样例")
         self._validation_label.setWordWrap(True)
         self._validation_label.setProperty("role", "subtitle")
         val_row.addWidget(self._validation_label, 1)
@@ -230,17 +229,17 @@ class RuleEditorDialog(QDialog):
         sample = self._example.text().strip()
         if sample:
             cleaned = clean_text(sample)
-            cleaned_hint = f"\n（实际送入引擎的清洗后文本：{cleaned or '（空）'}）" if cleaned != sample else ""
+            cleaned_hint = f"\n清洗后文本：{cleaned or '空'}" if cleaned != sample else ""
             if not cleaned:
                 self._set_validation_status(
-                    "warning", f"匹配失败：样例经预清洗后为空，实际解析时将无法命中{cleaned_hint}"
+                    "warning", f"匹配失败：样例清洗后为空{cleaned_hint}"
                 )
                 return
             m = re.search(pattern, cleaned, re.IGNORECASE)
             if m:
                 if not m.group(0):
                     self._set_validation_status(
-                        "error", f"匹配失败：匹配结果为空字符串，请调整正则表达式{cleaned_hint}"
+                        "error", f"匹配失败：匹配结果为空{cleaned_hint}"
                     )
                     return
                 tmp_rule = CustomRule(
@@ -253,21 +252,19 @@ class RuleEditorDialog(QDialog):
                 if not canonical.strip():
                     self._set_validation_status(
                         "error",
-                        f"匹配失败：格式化后的标准编码为空，请检查捕获组或格式模板{cleaned_hint}",
+                        f"匹配失败：标准编码为空{cleaned_hint}",
                     )
                     return
                 self._set_validation_status(
                     "success",
-                    f"匹配成功：标准编码 = {canonical}（前缀={prefix}，编号={number}）{cleaned_hint}",
+                    f"匹配成功：{canonical} · 前缀 {prefix} · 编号 {number}{cleaned_hint}",
                 )
             else:
                 self._set_validation_status(
-                    "warning", f"匹配失败：正则语法有效，但未命中清洗后的测试样例{cleaned_hint}"
+                    "warning", f"匹配失败：未命中测试样例{cleaned_hint}"
                 )
         else:
-            self._set_validation_status(
-                "success", "正则语法有效（建议输入测试样例验证清洗后匹配效果）"
-            )
+            self._set_validation_status("success", "正则语法有效")
 
     def _on_accept(self) -> None:
         self._validate_timer.stop()
