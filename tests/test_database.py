@@ -13,6 +13,7 @@ from src.core.config import (
     DEFAULT_COMPANION_EXTENSIONS,
     AppConfig,
     ConfigManager,
+    TableLayoutState,
     WindowGeometry,
     get_app_base_dir,
     get_resource_path,
@@ -265,6 +266,76 @@ class TestConfigManager:
         assert reloaded.config.theme == "light"
         assert reloaded.config.window_geometry.qt_geometry_b64 == ""
         assert Path(reloaded.config.current_db_path).parent == (tmp_path / "databases").resolve()
+
+    def test_non_finite_json_and_appearance_config(self, tmp_path: Path) -> None:
+        cfg_file = tmp_path / "config.json"
+        cfg_file.write_text(
+            """
+            {
+              "theme": "dark",
+              "ui_preset": "fluent",
+              "table_density": "compact",
+              "max_recent_dbs": Infinity,
+              "backup_keep_count": -Infinity,
+              "auto_backup": NaN,
+              "ignore_companion_files": Infinity,
+              "show_advanced_fields": -Infinity,
+              "window_geometry": {
+                "width": Infinity,
+                "height": NaN,
+                "x": Infinity,
+                "y": -Infinity,
+                "maximized": NaN
+              },
+              "table_layouts": {
+                "lib": {
+                  "column_widths": {
+                    "code": Infinity,
+                    "name": -Infinity,
+                    "source": NaN,
+                    "note": 320
+                  },
+                  "sort_desc": NaN
+                }
+              }
+            }
+            """,
+            encoding="utf-8",
+        )
+
+        mgr = ConfigManager(config_path=cfg_file, data_dir=tmp_path)
+        assert not (tmp_path / "config.corrupt.json").exists()
+        assert mgr.config.ui_preset == "fluent"
+        assert mgr.config.table_density == "compact"
+        assert mgr.config.max_recent_dbs == 10
+        assert mgr.config.backup_keep_count == 5
+        assert mgr.config.auto_backup is True
+        assert mgr.config.ignore_companion_files is True
+        assert mgr.config.show_advanced_fields is False
+        assert mgr.config.window_geometry.width == 1280
+        assert mgr.config.window_geometry.height == 800
+        assert mgr.config.window_geometry.x is None
+        assert mgr.config.window_geometry.y is None
+        assert mgr.config.window_geometry.maximized is False
+        assert mgr.config.table_layouts["lib"].column_widths == {"note": 320}
+        assert mgr.config.table_layouts["lib"].sort_desc is False
+
+        # Save and reload persists valid appearance settings
+        mgr.save()
+        reloaded = ConfigManager(config_path=cfg_file, data_dir=tmp_path)
+        assert reloaded.config.ui_preset == "fluent"
+        assert reloaded.config.table_density == "compact"
+
+        # Invalid ui_preset / table_density fall back to defaults
+        bad_cfg = AppConfig.from_dict({"ui_preset": "neon", "table_density": "ultra"})
+        assert bad_cfg.ui_preset == "linear"
+        assert bad_cfg.table_density == "comfortable"
+
+        # Direct TableLayoutState non-finite float guard
+        tls = TableLayoutState.from_dict(
+            {"column_widths": {"a": float("inf"), "b": float("-inf"), "c": float("nan"), "d": 180}}
+        )
+        assert tls.column_widths == {"d": 180}
 
 
 # ----------------------------------------------------------------------
@@ -641,3 +712,182 @@ class TestDatabaseRepository:
         # Closed DB raises DatabaseError
         with pytest.raises(DatabaseError, match="已关闭"):
             repo.count_records()
+
+    def test_fts5_trigram_migration_triggers_parity_and_fallback(
+        self, tmp_path: Path
+    ) -> None:
+        # 1. Create a legacy DB without records_fts, then open with DatabaseRepository -> rebuilds FTS5
+        legacy_db = tmp_path / "legacy.db"
+        conn = sqlite3.connect(str(legacy_db))
+        conn.executescript(
+            """
+            CREATE TABLE schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            INSERT INTO schema_meta(key, value) VALUES ('schema_version', '1');
+            CREATE TABLE import_batches (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                source_name TEXT NOT NULL DEFAULT '',
+                source_type TEXT NOT NULL DEFAULT 'txt',
+                total_count INTEGER NOT NULL DEFAULT 0,
+                added_count INTEGER NOT NULL DEFAULT 0,
+                duplicate_count INTEGER NOT NULL DEFAULT 0,
+                unrecognized_count INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL
+            );
+            CREATE TABLE records (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                canonical_code TEXT NOT NULL,
+                prefix TEXT NOT NULL DEFAULT '',
+                number TEXT NOT NULL DEFAULT '',
+                raw_code TEXT NOT NULL DEFAULT '',
+                raw_text TEXT NOT NULL DEFAULT '',
+                file_name TEXT NOT NULL DEFAULT '',
+                full_path TEXT NOT NULL DEFAULT '',
+                source_name TEXT NOT NULL DEFAULT '',
+                source_type TEXT NOT NULL DEFAULT 'txt',
+                file_size INTEGER NOT NULL DEFAULT 0,
+                file_ext TEXT NOT NULL DEFAULT '',
+                tags TEXT NOT NULL DEFAULT '',
+                part TEXT NOT NULL DEFAULT '',
+                matched_rule TEXT NOT NULL DEFAULT '',
+                confidence REAL NOT NULL DEFAULT 1.0,
+                batch_id INTEGER REFERENCES import_batches(id) ON DELETE SET NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                note TEXT NOT NULL DEFAULT ''
+            );
+            INSERT INTO records (
+                canonical_code, prefix, number, raw_code, raw_text, file_name,
+                full_path, source_name, created_at, updated_at, note
+            ) VALUES (
+                'MIG-001', 'MIG', '001', 'MIG-001', 'MIG-001_legacy', 'MIG_001_历史.mp4',
+                'D:/old/MIG_001_历史.mp4', '旧清单.txt', '2026-01-01 00:00:00', '2026-01-01 00:00:00', '迁移测试备注'
+            );
+            """
+        )
+        conn.commit()
+        conn.close()
+
+        with DatabaseRepository(legacy_db, auto_backup=False) as repo:
+            assert repo._fts5_available is True
+            assert repo.count_records(search="MIG_001") == 1
+            assert repo.count_records(search="迁移测试备注") == 1
+
+            # 2. Insert records with _, %, CJK, quotes and test parity between FTS5 and LIKE fallback
+            saved, _ = repo.add_records(
+                [
+                    _make_record("PCT-001", file_name="100%real_测试.mp4", note='带"引号备注'),
+                    _make_record("PCT-002", file_name="1000real_对比.mp4", note="普通说明"),
+                    _make_record("UND-001", file_name="ABC_001_中文.mp4", tags=["高清标签"]),
+                    _make_record("UND-002", file_name="ABC-001-英文.mp4", tags=["标清"]),
+                ]
+            )
+
+            queries = ["100%", "ABC_001", "迁移测试", "历史", "带\"引号", "高清标签", "mig_001", "100%\x00"]
+            for q in queries:
+                repo._fts5_available = True
+                fts_ids = sorted(r.id for r in repo.query_records(search=q) if r.id is not None)
+                fts_cnt = repo.count_records(search=q)
+                repo._fts5_available = False
+                like_ids = sorted(r.id for r in repo.query_records(search=q) if r.id is not None)
+                like_cnt = repo.count_records(search=q)
+                assert fts_ids == like_ids, f"Mismatch for query {q!r}"
+                assert fts_cnt == like_cnt == len(fts_ids)
+
+            repo._fts5_available = True
+            assert [r.canonical_code for r in repo.query_records(search="100%")] == ["PCT-001"]
+            assert [r.canonical_code for r in repo.query_records(search="ABC_001")] == ["UND-001"]
+
+            # 3. AFTER UPDATE trigger removes old trigram tokens and indexes new ones
+            target = repo.get_record(saved[0].id)
+            assert target is not None
+            target.note = "更新后全新关键字"
+            assert repo.update_record(target) is True
+            assert repo.count_records(search='带"引号') == 0
+            assert repo.count_records(search="更新后全新") == 1
+
+            # 4. AFTER DELETE trigger removes deleted record from FTS5
+            assert repo.delete_record(saved[0].id) is True
+            assert repo.count_records(search="更新后全新") == 0
+
+            # 5. Re-opening existing FTS5 DB preserves records_fts and backup restore works
+            bak = repo.create_backup(reason="fts_test")
+            assert bak is not None
+            repo.clear_all_records()
+            assert repo.count_records(search="ABC_001") == 0
+            repo.restore_backup(bak)
+            assert repo.count_records(search="ABC_001") == 1
+
+    def test_get_code_counts_for_codes_chunked(self, tmp_path: Path) -> None:
+        with DatabaseRepository(tmp_path / "counts.db", auto_backup=False) as repo:
+            recs = [
+                _make_record("DUP-001", file_name="DUP-001-a.mp4"),
+                _make_record("DUP-001", file_name="DUP-001-b.mp4"),
+                _make_record("DUP-001", file_name="DUP-001-c.mp4"),
+                _make_record("UNQ-002", file_name="UNQ-002.mp4"),
+            ]
+            recs.extend(_make_record(f"BLK-{i:04d}") for i in range(850))
+            repo.add_records(recs)
+
+            assert repo.get_code_counts_for_codes([]) == {}
+
+            requested = [" dup-001 ", "DUP-001", "MISSING-999"] + [
+                f"BLK-{i:04d}" for i in range(850)
+            ]
+            subset_counts = repo.get_code_counts_for_codes(requested)
+            assert subset_counts["DUP-001"] == 3
+            assert "UNQ-002" not in subset_counts
+            assert "MISSING-999" not in subset_counts
+            assert subset_counts["BLK-0849"] == 1
+            assert len(subset_counts) == 851
+
+            # Existing get_code_counts() remains intact
+            full_counts = repo.get_code_counts()
+            assert full_counts["DUP-001"] == 3
+            assert full_counts["UNQ-002"] == 1
+            assert len(full_counts) == 852
+
+    def test_fts5_operational_error_fallback_and_app_context(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(
+            "src.core.database._FTS5_DDL",
+            "CREATE VIRTUAL TABLE records_fts USING nonexistent_fts_mod(x);",
+        )
+        with DatabaseRepository(tmp_path / "nofs.db", auto_backup=False) as repo:
+            assert repo._fts5_available is False
+            repo.add_record(_make_record("FBK-001", file_name="FBK_001_fallback.mp4"))
+            assert repo.count_records(search="FBK_001") == 1
+            assert repo.count_records(search="fallback") == 1
+
+        # Verify AppContext lifecycle signals & undo_batch
+        from src.ui.app_context import AppContext
+
+        ctx = AppContext(config_manager=ConfigManager(data_dir=tmp_path / "ctx_data"))
+        events: list[str] = []
+        ctx.db_about_to_switch.connect(lambda: events.append("about"))
+        ctx.db_switched.connect(lambda p: events.append(f"switched:{Path(p).name}"))
+        ctx.appearance_changed.connect(lambda: events.append("appearance"))
+        ctx.data_changed.connect(lambda: events.append("data"))
+
+        try:
+            ctx.set_ui_preset("fluent")
+            ctx.set_table_density("compact")
+            ctx.set_theme("dark")
+            assert events.count("appearance") == 3
+            assert ctx.config.ui_preset == "fluent"
+            assert ctx.config.table_density == "compact"
+
+            _, batch = ctx.db.add_records(
+                [_make_record("UNDO-001"), _make_record("UNDO-002")],
+                batch=ImportBatch(source_name="undo.txt", total_count=2),
+            )
+            assert batch is not None and batch.id is not None
+            assert ctx.undo_batch(batch.id) == 2
+            assert ctx.db.count_records() == 0
+            assert "data" in events
+
+            db2 = tmp_path / "ctx_data" / "lib2.db"
+            ctx.create_database(db2)
+            assert events[-3:] == ["about", "switched:lib2.db", "data"]
+        finally:
+            ctx.close()
