@@ -124,7 +124,7 @@ def test_app_context_lifecycle_and_settings(isolated_ctx: AppContext, tmp_path: 
 
 
 def test_main_window_init_theme_switch_and_safe_shutdown(isolated_ctx: AppContext) -> None:
-    assert APP_VERSION.startswith("v2.0.")
+    assert APP_VERSION.startswith("v2.")
 
     # Seed duplicate records so DuplicatesView QTableView & copy button can be exercised
     isolated_ctx.db.add_records(
@@ -152,7 +152,7 @@ def test_main_window_init_theme_switch_and_safe_shutdown(isolated_ctx: AppContex
 
     win = MainWindow(isolated_ctx)
     try:
-        assert "v2.0." in win.windowTitle()
+        assert "v2." in win.windowTitle()
 
         # v2.0.0 WorkspaceSwitcher & zero-emoji vector sidebar navigation
         assert isinstance(win.workspace_switcher, WorkspaceSwitcher)
@@ -178,7 +178,7 @@ def test_main_window_init_theme_switch_and_safe_shutdown(isolated_ctx: AppContex
         assert isinstance(dup_view._table, QTableView)
         assert isinstance(dup_view._model, DuplicateTableModel)
         assert isinstance(dup_view._copy_btn, QToolButton)
-        assert dup_view._model.rowCount() == 2
+        assert _wait_until(lambda: dup_view._model.rowCount() == 2, timeout_s=10.0)
         dup_view._copy_btn.click()
         assert QApplication.clipboard().text() == "DUP-001"
 
@@ -582,7 +582,8 @@ def test_compare_view_mode_b_dual_list_coverage_e2e(
         # Coverage banner & progress bar reflect 60.0%
         assert view._ab_coverage_bar.value() == 600
         assert "60.0%" in view._lbl_ab_percent.text()
-        assert "60.0%" in view._lbl_ab_verdict.text()
+        assert "3/5" in view._lbl_ab_verdict.text()
+        assert "缺失 2" in view._lbl_ab_verdict.text()
 
         # Sub-tab models populated cleanly with exact Target B order
         assert view._model_ab_checklist.rowCount() == 5
@@ -725,7 +726,8 @@ def test_compare_view_mode_b_swap_exact_line_and_files(
         assert res.is_fully_covered is True
         assert res.coverage_rate == pytest.approx(100.0)
         assert res.missing_b_count == 0
-        assert "100.0%" in view._lbl_ab_verdict.text()
+        assert "100.0%" in view._lbl_ab_percent.text()
+        assert "2/2" in view._lbl_ab_verdict.text()
         assert view._btn_copy_missing.isEnabled() is False
         assert view._btn_export_missing.isEnabled() is False
 
