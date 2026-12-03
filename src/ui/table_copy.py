@@ -202,8 +202,9 @@ class TableCopyHelper(QObject):
         self._sc_copy: Optional[QShortcut] = None
         self._sc_copy_names: Optional[QShortcut] = None
         self._split_buttons: list[tuple[QToolButton, str, str, bool]] = []
-        self._model_connected = False
-        self._sel_connected = False
+        self._connected_model_id: int = 0
+        self._connected_sel_id: int = 0
+        self._all_codes_count_cache: Optional[int] = None
 
         if install_shortcuts:
             self.install_shortcuts()
@@ -265,14 +266,20 @@ class TableCopyHelper(QObject):
 
     def extract_codes(
         self,
-        rows: Optional[Sequence[int]] = None,
+        rows: Optional[Iterable[int]] = None,
         *,
         deduplicate: bool = True,
     ) -> list[str]:
         """Extract codes from ``rows`` (or selected/all rows when omitted)."""
-        target_rows = list(rows) if rows is not None else self.selected_rows()
-        if rows is None and not target_rows:
-            target_rows = self.all_rows()
+        if rows is not None:
+            target_rows: Iterable[int] = rows
+        else:
+            sel = self.selected_rows()
+            if sel:
+                target_rows = sel
+            else:
+                model = self._table.model()
+                target_rows = range(model.rowCount()) if model is not None else ()
         raw_codes = [c for r in target_rows if (c := self.extract_code(r))]
         return deduplicate_preserve_order(raw_codes) if deduplicate else raw_codes
 
@@ -468,22 +475,46 @@ class TableCopyHelper(QObject):
         self.update_split_buttons()
         return btn
 
+    def _invalidate_all_codes_cache(self, *_args: Any) -> None:
+        self._all_codes_count_cache = None
+
+    def _on_model_mutated(self, *_args: Any) -> None:
+        self._all_codes_count_cache = None
+        self.update_split_buttons()
+
     def _ensure_model_signals(self) -> None:
         model = self._table.model()
-        if model is not None and not self._model_connected:
-            self._model_connected = True
+        model_id = id(model) if model is not None else 0
+        if model is not None and model_id != self._connected_model_id:
+            self._all_codes_count_cache = None
+            self._connected_model_id = model_id
             for sig in (
                 model.modelReset,
                 model.rowsInserted,
                 model.rowsRemoved,
                 model.layoutChanged,
+                model.dataChanged,
             ):
-                sig.connect(self.update_split_buttons)
+                sig.connect(self._on_model_mutated, Qt.ConnectionType.UniqueConnection)
+        elif model is None:
+            self._connected_model_id = 0
 
         sel_model = self._table.selectionModel()
-        if sel_model is not None and not self._sel_connected:
-            self._sel_connected = True
-            sel_model.selectionChanged.connect(self.update_split_buttons)
+        sel_id = id(sel_model) if sel_model is not None else 0
+        if sel_model is not None and sel_id != self._connected_sel_id:
+            self._connected_sel_id = sel_id
+            sel_model.selectionChanged.connect(
+                self.update_split_buttons, Qt.ConnectionType.UniqueConnection
+            )
+        elif sel_model is None:
+            self._connected_sel_id = 0
+
+    def _get_all_codes_count(self) -> int:
+        if self._all_codes_count_cache is None:
+            model = self._table.model()
+            rows: Iterable[int] = range(model.rowCount()) if model is not None else ()
+            self._all_codes_count_cache = len(self.extract_codes(rows, deduplicate=True))
+        return self._all_codes_count_cache
 
     def _refresh_button_icons(self, theme: str) -> None:
         alive: list[tuple[QToolButton, str, str, bool]] = []
@@ -499,30 +530,31 @@ class TableCopyHelper(QObject):
         self._split_buttons = alive
 
     def update_split_buttons(self, *_args: Any) -> None:
-        """Sync split button labels and enabled state with current selection & visible codes."""
+        """Sync split button labels and enabled state in O(selected rows) time."""
         if not self._split_buttons:
             return
         self._ensure_model_signals()
         sel_rows = self.selected_rows()
         sel_codes = self.extract_codes(sel_rows, deduplicate=True) if sel_rows else []
-        all_codes = self.extract_codes(self.all_rows(), deduplicate=True)
+        all_count = 0 if sel_codes else self._get_all_codes_count()
 
         alive: list[tuple[QToolButton, str, str, bool]] = []
         for entry in self._split_buttons:
             btn, sel_label, all_label, _primary = entry
             try:
                 if sel_codes:
-                    btn.setText(f"{sel_label} ({len(sel_codes)})")
+                    n = len(sel_codes)
+                    btn.setText(f"{sel_label} ({n})")
                     btn.setEnabled(True)
-                    btn.setToolTip(f"点击复制已选中的 {len(sel_codes)} 个去重编码（每行一个）")
-                elif all_codes:
-                    btn.setText(f"{all_label} ({len(all_codes)})")
+                    btn.setToolTip(f"复制已选中的 {n} 个编码")
+                elif all_count > 0:
+                    btn.setText(f"{all_label} ({all_count})")
                     btn.setEnabled(True)
-                    btn.setToolTip(f"点击复制当前列表全部 {len(all_codes)} 个去重编码（每行一个）")
+                    btn.setToolTip(f"复制全部 {all_count} 个编码")
                 else:
                     btn.setText(all_label)
                     btn.setEnabled(False)
-                    btn.setToolTip("当前没有可复制的编码")
+                    btn.setToolTip("无可用编码")
                 alive.append(entry)
             except RuntimeError:
                 pass
