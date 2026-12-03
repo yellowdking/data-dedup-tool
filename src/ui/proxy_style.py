@@ -13,27 +13,39 @@ Replaces broken/native OS indicators with razor-sharp antialiased vector craft:
 
 from __future__ import annotations
 
+from functools import lru_cache
 from typing import Optional
 
-from PySide6.QtCore import QPointF, QRectF, Qt
-from PySide6.QtGui import QBrush, QColor, QPainter, QPainterPath, QPen
+from PySide6.QtCore import QEvent, QObject, QPointF, QRectF, Qt
+from PySide6.QtGui import QBrush, QColor, QPainter, QPainterPath, QPalette, QPen
 from PySide6.QtWidgets import (
     QAbstractSpinBox,
     QApplication,
     QComboBox,
+    QDialog,
+    QMenu,
     QProxyStyle,
     QStyle,
     QStyleFactory,
     QStyleOption,
     QStyleOptionHeader,
     QStyleOptionSpinBox,
+    QToolTip,
     QWidget,
 )
 
 from src.ui.icons import paint_icon
-from src.ui.theme import get_palette
+from src.ui.theme import (
+    build_stylesheet,
+    get_active_density,
+    get_active_preset,
+    get_palette,
+)
 
 _STYLE_ATTR = "_app_proxy_style"
+_POPUP_STYLER_ATTR = "_theme_popup_styler"
+_PALETTE_KEY_ATTR = "_applied_palette_key"
+_STYLED_KEY_PROP = "_styled_appearance_key"
 
 
 class AppProxyStyle(QProxyStyle):
@@ -465,3 +477,216 @@ def sync_app_style_theme(theme: str) -> None:
     proxy = getattr(app, _STYLE_ATTR, None)
     if isinstance(proxy, AppProxyStyle):
         proxy.set_theme(theme)
+
+
+def _normalize_appearance_args(
+    theme: str = "light",
+    preset: Optional[str] = None,
+    density: Optional[str] = None,
+) -> tuple[str, str, str]:
+    norm = "dark" if theme == "dark" else "light"
+    eff_preset = (
+        get_active_preset()
+        if preset is None
+        else ("fluent" if str(preset).strip().lower() == "fluent" else "linear")
+    )
+    eff_density = (
+        get_active_density()
+        if density is None
+        else ("compact" if str(density).strip().lower() == "compact" else "comfortable")
+    )
+    return norm, eff_preset, eff_density
+
+
+@lru_cache(maxsize=8)
+def _build_qpalette_cached(norm_theme: str, eff_preset: str) -> QPalette:
+    p = get_palette(norm_theme, preset=eff_preset)
+    pal = QPalette()
+    win_col = QColor(p["bg_window"])
+    base_col = QColor(p["bg_input"])
+    alt_col = QColor(p["bg_surface_alt"])
+    surf_col = QColor(p["bg_surface"])
+    fg_col = QColor(p["text_primary"])
+    disabled_fg = QColor(p["btn_disabled_text"])
+    disabled_bg = QColor(p["btn_disabled_bg"])
+    accent_col = QColor(p["accent"])
+    placeholder_col = QColor(p["text_muted"])
+
+    active_roles = (
+        (QPalette.ColorRole.Window, win_col),
+        (QPalette.ColorRole.WindowText, fg_col),
+        (QPalette.ColorRole.Base, base_col),
+        (QPalette.ColorRole.AlternateBase, alt_col),
+        (QPalette.ColorRole.ToolTipBase, surf_col),
+        (QPalette.ColorRole.ToolTipText, fg_col),
+        (QPalette.ColorRole.Text, fg_col),
+        (QPalette.ColorRole.Button, surf_col),
+        (QPalette.ColorRole.ButtonText, fg_col),
+        (QPalette.ColorRole.Highlight, accent_col),
+        (QPalette.ColorRole.HighlightedText, QColor("#FFFFFF")),
+        (QPalette.ColorRole.PlaceholderText, placeholder_col),
+    )
+    for group in (QPalette.ColorGroup.Active, QPalette.ColorGroup.Inactive):
+        for role, col in active_roles:
+            pal.setColor(group, role, col)
+
+    disabled_roles = (
+        (QPalette.ColorRole.Window, win_col),
+        (QPalette.ColorRole.WindowText, disabled_fg),
+        (QPalette.ColorRole.Base, alt_col),
+        (QPalette.ColorRole.AlternateBase, alt_col),
+        (QPalette.ColorRole.ToolTipBase, surf_col),
+        (QPalette.ColorRole.ToolTipText, disabled_fg),
+        (QPalette.ColorRole.Text, disabled_fg),
+        (QPalette.ColorRole.Button, disabled_bg),
+        (QPalette.ColorRole.ButtonText, disabled_fg),
+        (QPalette.ColorRole.Highlight, alt_col),
+        (QPalette.ColorRole.HighlightedText, disabled_fg),
+        (QPalette.ColorRole.PlaceholderText, disabled_fg),
+    )
+    for role, col in disabled_roles:
+        pal.setColor(QPalette.ColorGroup.Disabled, role, col)
+    return pal
+
+
+def build_qpalette(
+    theme: str = "light",
+    preset: Optional[str] = None,
+) -> QPalette:
+    """Build a native ``QPalette`` mapped cleanly from ``get_palette(theme, preset)``."""
+    norm, eff_preset, _ = _normalize_appearance_args(theme, preset, None)
+    return QPalette(_build_qpalette_cached(norm, eff_preset))
+
+
+class ThemePopupStyler(QObject):
+    """Lazy Polish/Show event filter styling top-level ``QDialog`` / ``QMenu`` and tooltips."""
+
+    def __init__(
+        self,
+        app: QApplication,
+        theme: str = "light",
+        *,
+        preset: Optional[str] = None,
+        density: Optional[str] = None,
+    ) -> None:
+        super().__init__(app)
+        self._app = app
+        self._theme: str = ""
+        self._preset: str = ""
+        self._density: str = ""
+        self._key: str = ""
+        self._palette: QPalette = QPalette()
+        self.set_appearance(theme, preset=preset, density=density)
+        app.installEventFilter(self)
+
+    @property
+    def appearance_key(self) -> str:
+        return self._key
+
+    def set_appearance(
+        self,
+        theme: str,
+        *,
+        preset: Optional[str] = None,
+        density: Optional[str] = None,
+    ) -> bool:
+        """Update target appearance key and refresh any currently visible popups."""
+        norm, eff_preset, eff_density = _normalize_appearance_args(theme, preset, density)
+        new_key = f"{norm}|{eff_preset}|{eff_density}"
+        if new_key == self._key:
+            return False
+        self._theme = norm
+        self._preset = eff_preset
+        self._density = eff_density
+        self._key = new_key
+        self._palette = build_qpalette(norm, preset=eff_preset)
+        for widget in self._app.topLevelWidgets():
+            if widget.isVisible():
+                self.style_widget(widget)
+        return True
+
+    def style_widget(self, widget: QWidget) -> bool:
+        """Apply cached QSS & palette to a popup/dialog if its appearance key is stale."""
+        if not isinstance(widget, QWidget):
+            return False
+        is_menu = isinstance(widget, QMenu)
+        is_dialog = isinstance(widget, QDialog) and widget.isWindow()
+        is_tooltip = (
+            not is_menu
+            and not is_dialog
+            and (widget.windowFlags() & Qt.WindowType.WindowType_Mask) == Qt.WindowType.ToolTip
+        )
+        if not (is_menu or is_dialog or is_tooltip):
+            return False
+        if widget.property(_STYLED_KEY_PROP) == self._key:
+            return False
+        widget.setProperty(_STYLED_KEY_PROP, self._key)
+        widget.setPalette(self._palette)
+        if is_menu or is_dialog:
+            widget.setStyleSheet(
+                build_stylesheet(self._theme, preset=self._preset, density=self._density)
+            )
+        return True
+
+    def eventFilter(self, watched: QObject, event: QEvent) -> bool:
+        try:
+            ev_type = event.type()
+            if ev_type == QEvent.Type.Polish or ev_type == QEvent.Type.Show:
+                if isinstance(watched, QWidget):
+                    self.style_widget(watched)
+        except RuntimeError:
+            return False
+        return False
+
+
+def install_theme_popup_styler(
+    app: QApplication,
+    theme: str = "light",
+    *,
+    preset: Optional[str] = None,
+    density: Optional[str] = None,
+) -> ThemePopupStyler:
+    """Install (or update) the singleton ``ThemePopupStyler`` on ``app``."""
+    existing = getattr(app, _POPUP_STYLER_ATTR, None)
+    if isinstance(existing, ThemePopupStyler):
+        existing.set_appearance(theme, preset=preset, density=density)
+        return existing
+    styler = ThemePopupStyler(app, theme=theme, preset=preset, density=density)
+    setattr(app, _POPUP_STYLER_ATTR, styler)
+    return styler
+
+
+def get_theme_popup_styler(
+    app: Optional[QApplication] = None,
+) -> Optional[ThemePopupStyler]:
+    """Return the installed ``ThemePopupStyler`` if present."""
+    target = app if app is not None else QApplication.instance()
+    if not isinstance(target, QApplication):
+        return None
+    styler = getattr(target, _POPUP_STYLER_ATTR, None)
+    return styler if isinstance(styler, ThemePopupStyler) else None
+
+
+def sync_app_palette_and_popups(
+    app: Optional[QApplication],
+    theme: str,
+    preset: Optional[str] = None,
+    density: Optional[str] = None,
+) -> Optional[ThemePopupStyler]:
+    """Sync application/tooltip ``QPalette`` and lazy ``ThemePopupStyler``."""
+    target = app if isinstance(app, QApplication) else QApplication.instance()
+    if not isinstance(target, QApplication):
+        return None
+    norm, eff_preset, eff_density = _normalize_appearance_args(theme, preset, density)
+    pal_key = (norm, eff_preset)
+    if getattr(target, _PALETTE_KEY_ATTR, None) != pal_key:
+        pal = build_qpalette(norm, preset=eff_preset)
+        target.setPalette(pal)
+        QToolTip.setPalette(pal)
+        setattr(target, _PALETTE_KEY_ATTR, pal_key)
+    return install_theme_popup_styler(
+        target,
+        norm,
+        preset=eff_preset,
+        density=eff_density,
+    )
