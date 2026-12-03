@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import inspect
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from PySide6.QtCore import QSize, Qt
 from PySide6.QtWidgets import (
@@ -58,12 +58,19 @@ def _escape_mnemonic(text: str) -> str:
     return str(text or "").replace("&", "&&")
 
 
-def _inspect_file_for_import(path_str: str) -> dict[str, Any]:
+def _inspect_file_for_import(
+    path_str: str,
+    *,
+    cancel_check: Optional[Callable[[], bool]] = None,
+) -> dict[str, Any]:
     """Quickly inspect an Excel/Word/CSV file to decide whether Import Picker is needed."""
     file_path = Path(path_str)
     ext = file_path.suffix.lower()
     if ext in {".xlsx", ".xlsm"}:
-        sheets = list_excel_sheets(file_path)
+        if cancel_check is not None and "cancel_check" in inspect.signature(list_excel_sheets).parameters:
+            sheets = list_excel_sheets(file_path, cancel_check=cancel_check)
+        else:
+            sheets = list_excel_sheets(file_path)
         return {"path": path_str, "kind": "excel", "sheets": sheets}
 
     if ext == ".docx":
@@ -71,11 +78,21 @@ def _inspect_file_for_import(path_str: str) -> dict[str, Any]:
         para_count = 0
         list_word_fn = getattr(doc_reader, "list_word_tables_info", None)
         if callable(list_word_fn):
-            tables_info = list(list_word_fn(file_path))
+            if cancel_check is not None and "cancel_check" in inspect.signature(list_word_fn).parameters:
+                tables_info = list(list_word_fn(file_path, cancel_check=cancel_check))
+            else:
+                tables_info = list(list_word_fn(file_path))
         try:
-            import docx
+            load_docx_fn = getattr(doc_reader, "_load_docx_document", None)
+            if callable(load_docx_fn):
+                if cancel_check is not None and "cancel_check" in inspect.signature(load_docx_fn).parameters:
+                    doc = load_docx_fn(file_path, cancel_check=cancel_check)
+                else:
+                    doc = load_docx_fn(file_path)
+            else:
+                import docx
 
-            doc = docx.Document(str(file_path))
+                doc = docx.Document(str(file_path))
             para_count = sum(1 for p in doc.paragraphs if str(p.text or "").strip())
             if not callable(list_word_fn):
                 for idx, tbl in enumerate(doc.tables, start=1):
@@ -96,6 +113,8 @@ def _inspect_file_for_import(path_str: str) -> dict[str, Any]:
                             "preview": " / ".join(prev_cells),
                         }
                     )
+        except InterruptedError:
+            raise
         except Exception:
             if not tables_info:
                 raise
@@ -113,6 +132,8 @@ def _call_load_tables_from_file(
     path_str: str,
     opts: dict[str, Any],
     parser_engine: Any,
+    *,
+    cancel_check: Optional[Callable[[], bool]] = None,
 ) -> list[DataTable]:
     """Invoke doc_reader.load_tables_from_file forwarding only supported keyword arguments."""
     sig_params = inspect.signature(load_tables_from_file).parameters
@@ -127,6 +148,8 @@ def _call_load_tables_from_file(
     ):
         if key in opts and key in sig_params:
             kwargs[key] = opts[key]
+    if cancel_check is not None and "cancel_check" in sig_params:
+        kwargs["cancel_check"] = cancel_check
     return load_tables_from_file(path_str, **kwargs)
 
 
@@ -142,7 +165,7 @@ class _PerTableKeyDialog(QDialog):
         default_column: str = "",
     ) -> None:
         super().__init__(parent)
-        self.setWindowTitle("配置各表关键列（支持有序多列组合键）")
+        self.setWindowTitle("按表指定关键列")
         self.resize(680, 440)
         self._theme = _detect_theme(parent)
         self._tables = list(tables)
@@ -177,17 +200,10 @@ class _PerTableKeyDialog(QDialog):
         root.setContentsMargins(18, 16, 18, 16)
         root.setSpacing(10)
 
-        hint = QLabel(
-            "按槽位顺序（关键列 1、关键列 2 …）对齐各表的比对列，避免不同表列顺序不一致导致组合键错位。"
-        )
-        hint.setWordWrap(True)
-        hint.setProperty("role", "subtitle")
-        root.addWidget(hint)
-
         slot_bar = QHBoxLayout()
         slot_bar.setSpacing(8)
 
-        self._btn_add_slot = QPushButton("添加组合键列")
+        self._btn_add_slot = QPushButton("添加组合列")
         self._btn_add_slot.setProperty("compact", True)
         self._btn_add_slot.setIcon(get_icon("plus", 14, theme=self._theme))
         self._btn_add_slot.setIconSize(QSize(14, 14))
@@ -203,10 +219,9 @@ class _PerTableKeyDialog(QDialog):
 
         slot_bar.addStretch()
 
-        btn_clear = QPushButton("恢复默认 / 清除按表配置")
+        btn_clear = QPushButton("恢复默认")
         btn_clear.setProperty("compact", True)
         btn_clear.setProperty("variant", "ghost")
-        btn_clear.setToolTip("清除按表自定义配置，重新跟随主界面的统一关键列下拉框")
         btn_clear.clicked.connect(self._on_clear_and_accept)
         slot_bar.addWidget(btn_clear)
 
@@ -228,7 +243,7 @@ class _PerTableKeyDialog(QDialog):
         btn_row.addStretch()
         btn_cancel = QPushButton("取消")
         btn_cancel.clicked.connect(self.reject)
-        btn_ok = QPushButton("应用关键列配置")
+        btn_ok = QPushButton("应用")
         btn_ok.setProperty("variant", "primary")
         btn_ok.clicked.connect(self.accept)
         btn_row.addWidget(btn_cancel)
@@ -257,7 +272,7 @@ class _PerTableKeyDialog(QDialog):
         grid.addWidget(hdr_tbl, 0, 0)
 
         for s_idx in range(self._slot_count):
-            lbl = QLabel(f"关键列 {s_idx + 1}" + ("（必选）" if s_idx == 0 else "（可选）"))
+            lbl = QLabel(f"关键列 {s_idx + 1}")
             lbl.setProperty("role", "section")
             grid.addWidget(lbl, 0, s_idx + 1)
 
@@ -375,7 +390,7 @@ class _ImportOptionsDialog(QDialog):
         parent: Optional[QWidget] = None,
     ) -> None:
         super().__init__(parent)
-        self.setWindowTitle("选择导入的工作表、表格与表头行")
+        self.setWindowTitle("导入选项")
         self.resize(660, 480)
         self._theme = _detect_theme(parent)
         self._file_specs = list(file_specs)
@@ -384,11 +399,6 @@ class _ImportOptionsDialog(QDialog):
         root = QVBoxLayout(self)
         root.setContentsMargins(18, 16, 18, 16)
         root.setSpacing(10)
-
-        hint = QLabel("勾选需要导入的 Excel 工作表或 Word 表格，并可指定表头所在行（支持跳过标题行或无表头）。")
-        hint.setWordWrap(True)
-        hint.setProperty("role", "subtitle")
-        root.addWidget(hint)
 
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
@@ -484,19 +494,19 @@ class _ImportOptionsDialog(QDialog):
                     btn_all.clicked.connect(lambda _=False, items=chk_list: [c.setChecked(True) for c in items])
                     btn_none.clicked.connect(lambda _=False, items=chk_list: [c.setChecked(False) for c in items])
                 else:
-                    empty_lbl = QLabel("未检测到嵌入式表格，可导入正文段落。")
+                    empty_lbl = QLabel("未检测到表格")
                     empty_lbl.setProperty("role", "muted")
                     c_layout.addWidget(empty_lbl)
 
                 opt_row = QHBoxLayout()
                 opt_row.setSpacing(14)
                 chk_para = QCheckBox(
-                    "同时导入正文段落为独立表" + (f"（约 {para_count} 段）" if para_count else "")
+                    "导入正文段落" + (f" ({para_count})" if para_count else "")
                 )
                 chk_para.setChecked(not bool(tables_info))
                 opt_row.addWidget(chk_para)
 
-                chk_nested = QCheckBox("包含单元格嵌套表格")
+                chk_nested = QCheckBox("包含嵌套表格")
                 chk_nested.setChecked(False)
                 opt_row.addWidget(chk_nested)
                 opt_row.addStretch()
@@ -510,15 +520,15 @@ class _ImportOptionsDialog(QDialog):
 
             hdr_row = QHBoxLayout()
             hdr_row.setSpacing(8)
-            hdr_lbl = QLabel("表头设置：")
+            hdr_lbl = QLabel("表头：")
             hdr_lbl.setProperty("role", "subtitle")
             hdr_row.addWidget(hdr_lbl)
 
             hdr_combo = QComboBox()
-            hdr_combo.addItem("第 1 行作为表头（默认）", (True, 0))
-            hdr_combo.addItem("第 2 行作为表头（跳过第 1 行标题）", (True, 1))
-            hdr_combo.addItem("第 3 行作为表头（跳过前 2 行）", (True, 2))
-            hdr_combo.addItem("无表头（自动生成 列1、列2…）", (False, 0))
+            hdr_combo.addItem("第 1 行作为表头", (True, 0))
+            hdr_combo.addItem("第 2 行作为表头", (True, 1))
+            hdr_combo.addItem("第 3 行作为表头", (True, 2))
+            hdr_combo.addItem("无表头", (False, 0))
             hdr_row.addWidget(hdr_combo)
             hdr_row.addStretch()
             c_layout.addLayout(hdr_row)
@@ -533,9 +543,9 @@ class _ImportOptionsDialog(QDialog):
 
         btn_row = QHBoxLayout()
         btn_row.addStretch()
-        btn_cancel = QPushButton("取消导入")
+        btn_cancel = QPushButton("取消")
         btn_cancel.clicked.connect(self.reject)
-        btn_ok = QPushButton("确认导入选中内容")
+        btn_ok = QPushButton("导入")
         btn_ok.setProperty("variant", "primary")
         btn_ok.clicked.connect(self.accept)
         btn_row.addWidget(btn_cancel)
@@ -589,14 +599,6 @@ class _ColumnManagerDialog(QDialog):
         root.setContentsMargins(18, 16, 18, 16)
         root.setSpacing(10)
 
-        hint = QLabel(
-            f"当前表「{table.name}」共 {table.row_count:,} 行 × {table.col_count} 列。"
-            "可重命名列名以对齐多表合并字段，或取消勾选不需要的列。"
-        )
-        hint.setWordWrap(True)
-        hint.setProperty("role", "subtitle")
-        root.addWidget(hint)
-
         tool_row = QHBoxLayout()
         tool_row.setSpacing(8)
         btn_all = QPushButton("全部保留")
@@ -612,6 +614,9 @@ class _ColumnManagerDialog(QDialog):
         tool_row.addWidget(btn_inv)
         tool_row.addWidget(btn_reset)
         tool_row.addStretch()
+        dim_lbl = QLabel(f"{table.row_count:,} 行 × {table.col_count} 列")
+        dim_lbl.setProperty("role", "muted")
+        tool_row.addWidget(dim_lbl)
         root.addLayout(tool_row)
 
         self._err_lbl = QLabel("")
@@ -621,7 +626,7 @@ class _ColumnManagerDialog(QDialog):
 
         self._grid_tbl = QTableWidget(len(self._col_infos), 6)
         self._grid_tbl.setHorizontalHeaderLabels(
-            ["保留", "原列名", "目标列名（可编辑）", "非空 / 填充率", "唯一值", "样本预览"]
+            ["保留", "原列名", "目标列名", "填充率", "唯一值", "样本"]
         )
         self._grid_tbl.setShowGrid(False)
         self._grid_tbl.verticalHeader().setVisible(False)
@@ -647,7 +652,7 @@ class _ColumnManagerDialog(QDialog):
             self._grid_tbl.setItem(idx, 1, orig_item)
 
             edit = QLineEdit(info.name)
-            edit.setPlaceholderText("输入新列名...")
+            edit.setPlaceholderText("新列名...")
             self._name_edits.append(edit)
             self._grid_tbl.setCellWidget(idx, 2, edit)
 
@@ -682,7 +687,7 @@ class _ColumnManagerDialog(QDialog):
         btn_row.addStretch()
         btn_cancel = QPushButton("取消")
         btn_cancel.clicked.connect(self.reject)
-        btn_ok = QPushButton("应用列变更")
+        btn_ok = QPushButton("应用")
         btn_ok.setProperty("variant", "primary")
         btn_ok.clicked.connect(self._validate_and_accept)
         btn_row.addWidget(btn_cancel)
@@ -778,7 +783,7 @@ class _RowDetailDialog(QDialog):
         btn_row.addWidget(btn_copy)
 
         if can_jump:
-            btn_jump = QPushButton("定位到原表此行")
+            btn_jump = QPushButton("定位此行")
             btn_jump.setProperty("variant", "outline")
             btn_jump.clicked.connect(self._on_jump)
             btn_row.addWidget(btn_jump)
