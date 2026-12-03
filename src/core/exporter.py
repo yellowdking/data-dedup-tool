@@ -16,6 +16,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
+from .io_utils import sanitize_surrogates
 from .models import (
     ChecklistEntry,
     CompareResult,
@@ -25,14 +26,49 @@ from .models import (
     ParseResult,
 )
 
-try:
-    from openpyxl import Workbook
-    from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
-    from openpyxl.utils import get_column_letter
+_OPENPYXL_CACHE: Optional[dict[str, Any]] = None
 
-    _HAS_OPENPYXL = True
-except ImportError:  # pragma: no cover - surfaced with friendly ExportError
-    _HAS_OPENPYXL = False
+
+def _load_openpyxl_symbols() -> dict[str, Any]:
+    global _OPENPYXL_CACHE
+    if _OPENPYXL_CACHE is None:
+        try:
+            from openpyxl import Workbook
+            from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+            from openpyxl.utils import get_column_letter
+        except ImportError as exc:  # pragma: no cover - surfaced with friendly ExportError
+            raise ExportError("缺少 openpyxl 依赖，无法导出 Excel (.xlsx) 文件。") from exc
+        _OPENPYXL_CACHE = {
+            "Workbook": Workbook,
+            "Alignment": Alignment,
+            "Border": Border,
+            "Font": Font,
+            "PatternFill": PatternFill,
+            "Side": Side,
+            "get_column_letter": get_column_letter,
+        }
+    return _OPENPYXL_CACHE
+
+
+def _create_workbook() -> Any:
+    wb_cls = globals().get("Workbook") or _load_openpyxl_symbols()["Workbook"]
+    return wb_cls()
+
+
+def __getattr__(name: str) -> Any:
+    if name in {
+        "Workbook",
+        "Alignment",
+        "Border",
+        "Font",
+        "PatternFill",
+        "Side",
+        "get_column_letter",
+    }:
+        val = _load_openpyxl_symbols()[name]
+        globals()[name] = val
+        return val
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 # Excel OOXML hard limits.
@@ -52,7 +88,21 @@ def sanitize_xml_text(value: object) -> str:
     """Convert any value to an XML 1.0-safe string for openpyxl and python-docx."""
     if value is None:
         return ""
-    return _ILLEGAL_XML_RE.sub("", str(value))
+    return _ILLEGAL_XML_RE.sub("", sanitize_surrogates(str(value)))
+
+
+def _is_formula_payload(text: str) -> bool:
+    """Return True if ``text`` could trigger spreadsheet formula/DDE evaluation."""
+    if not text:
+        return False
+    if text[0] in ("\t", "\r"):
+        return True
+    stripped = text.lstrip(" \t\r\n")
+    if not stripped:
+        return False
+    if stripped[0] in ("=", "+", "-", "@"):
+        return not _PURE_SIGNED_NUMBER_RE.match(stripped)
+    return False
 
 
 def neutralize_formula_text(text: str) -> str:
@@ -60,9 +110,7 @@ def neutralize_formula_text(text: str) -> str:
 
     Pure signed numeric strings (e.g. ``"-123.45"``, ``"+12"``) are preserved as-is.
     """
-    if not text:
-        return text
-    if text[0] in _FORMULA_TRIGGER_CHARS and not _PURE_SIGNED_NUMBER_RE.match(text):
+    if _is_formula_payload(text):
         return "'" + text
     return text
 
@@ -72,15 +120,10 @@ def _sanitize_excel_value(
     *,
     escape_formulas: bool = True,
 ) -> object:
-    """Sanitize a cell value for safe writing into an Excel (.xlsx) worksheet.
-
-    - Strips XML 1.0 illegal characters (including ``\\x00``, ``\\ufffe``, ``\\uffff``).
-    - Neutralizes formula-leading strings so Excel/openpyxl never emits formula cells.
-    - Truncates strings exceeding Excel's 32,767-character cell cap with ``"..."``.
-    """
+    """Sanitize a cell value for safe writing into an Excel (.xlsx) worksheet."""
     if not isinstance(value, str):
         return value
-    cleaned = _ILLEGAL_XML_RE.sub("", value)
+    cleaned = _ILLEGAL_XML_RE.sub("", sanitize_surrogates(value))
     if escape_formulas:
         cleaned = neutralize_formula_text(cleaned)
     if len(cleaned) > EXCEL_MAX_CELL_CHARS:
@@ -93,30 +136,15 @@ def _sanitize_csv_value(
     *,
     escape_formulas: bool = True,
 ) -> object:
-    """Sanitize a cell value for safe single-line UTF-8-SIG CSV export.
-
-    Strips illegal XML/NUL bytes, collapses CR/LF newlines to spaces, and
-    neutralizes spreadsheet formula-leading payloads.
-    """
+    """Sanitize a cell value for safe single-line UTF-8-SIG CSV export."""
     if value is None:
         return ""
     if not isinstance(value, str):
         return value
-    cleaned = _ILLEGAL_XML_RE.sub("", value)
-    had_dangerous_prefix = (
-        bool(cleaned)
-        and cleaned[0] in _FORMULA_TRIGGER_CHARS
-        and not _PURE_SIGNED_NUMBER_RE.match(cleaned)
-    )
+    cleaned = _ILLEGAL_XML_RE.sub("", sanitize_surrogates(value))
+    had_dangerous_prefix = _is_formula_payload(cleaned)
     cleaned = cleaned.replace("\r\n", " ").replace("\r", " ").replace("\n", " ")
-    if escape_formulas and (
-        had_dangerous_prefix
-        or (
-            bool(cleaned)
-            and cleaned[0] in _FORMULA_TRIGGER_CHARS
-            and not _PURE_SIGNED_NUMBER_RE.match(cleaned)
-        )
-    ):
+    if escape_formulas and (had_dangerous_prefix or _is_formula_payload(cleaned)):
         cleaned = "'" + cleaned
     return cleaned
 
@@ -222,8 +250,7 @@ def _display_width(value: object) -> int:
 
 
 def _require_openpyxl() -> None:
-    if not _HAS_OPENPYXL:
-        raise ExportError("缺少 openpyxl 依赖，无法导出 Excel (.xlsx) 文件。")
+    _load_openpyxl_symbols()
 
 
 def _check_cancelled(cancel_check: Optional[Callable[[], bool]]) -> None:
@@ -258,6 +285,14 @@ def _write_styled_sheet(
             f"导出数据共 {col_count:,} 列，超出 Excel 单工作表最大列数限制（{EXCEL_MAX_COLS:,} 列），"
             "请删减列后重试。"
         )
+
+    syms = _load_openpyxl_symbols()
+    Alignment = syms["Alignment"]
+    Border = syms["Border"]
+    Font = syms["Font"]
+    PatternFill = syms["PatternFill"]
+    Side = syms["Side"]
+    get_column_letter = syms["get_column_letter"]
 
     header_font = Font(name="Microsoft YaHei", size=10, bold=True, color="FFFFFF")
     body_font = Font(name="Microsoft YaHei", size=10, color="1E293B")
@@ -362,9 +397,10 @@ def _save_workbook_safely(wb: Any, output_path: Path) -> Path:
 
 
 def _write_text_safely(output_path: Path, content: str, *, encoding: str = "utf-8") -> Path:
+    safe_content = sanitize_surrogates(content)
     return _atomic_write_file(
         output_path,
-        lambda tmp_path: tmp_path.write_text(content, encoding=encoding),
+        lambda tmp_path: tmp_path.write_text(safe_content, encoding=encoding),
         tmp_suffix=".tmp",
     )
 
@@ -470,7 +506,7 @@ def export_records_excel(
     target = Path(output_path)
     _check_target_writable(target)
 
-    wb = Workbook()
+    wb = _create_workbook()
     ws = wb.active
     ws.title = "数据清单"
 
@@ -562,7 +598,7 @@ def export_duplicate_groups_excel(
     target = Path(output_path)
     _check_target_writable(target)
 
-    wb = Workbook()
+    wb = _create_workbook()
 
     ws_detail = wb.active
     ws_detail.title = "重复项明细"
@@ -773,7 +809,7 @@ def export_compare_result_excel(
     target = Path(output_path)
     _check_target_writable(target)
 
-    wb = Workbook()
+    wb = _create_workbook()
 
     if result.mode == "ab":
         checklist = _resolve_ab_checklist(result)

@@ -27,6 +27,7 @@ from .exporter import (
     _atomic_write_file,
     _check_cancelled,
     _check_target_writable,
+    _create_workbook,
     _require_openpyxl,
     _save_workbook_safely,
     _write_csv_safely,
@@ -36,24 +37,63 @@ from .exporter import (
 )
 from .table_data import DataTable, TableDedupReport, TableRowRef
 
-try:
-    from openpyxl import Workbook
-except ImportError:  # pragma: no cover - surfaced with friendly ExportError
-    Workbook = None  # type: ignore[assignment]
+WORD_MAX_COLS = 63
+_DOCX_CACHE: Optional[dict[str, Any]] = None
 
-try:
-    import docx
-    from docx.enum.style import WD_STYLE_TYPE
-    from docx.enum.table import WD_TABLE_ALIGNMENT
-    from docx.oxml import OxmlElement, parse_xml
-    from docx.oxml.ns import nsdecls, qn
-    from docx.oxml.parser import oxml_parser
-    from docx.shared import Pt, RGBColor
-    from lxml import etree as _lxml_etree
 
-    _HAS_DOCX = True
-except ImportError:  # pragma: no cover - surfaced with friendly ExportError
-    _HAS_DOCX = False
+def _load_docx_symbols() -> dict[str, Any]:
+    global _DOCX_CACHE
+    if _DOCX_CACHE is None:
+        try:
+            import docx
+            from docx.enum.style import WD_STYLE_TYPE
+            from docx.enum.table import WD_TABLE_ALIGNMENT
+            from docx.oxml import OxmlElement, parse_xml
+            from docx.oxml.ns import nsdecls, qn
+            from docx.oxml.parser import oxml_parser
+            from docx.shared import Pt, RGBColor
+            from lxml import etree as _lxml_etree
+        except ImportError as exc:  # pragma: no cover - surfaced with friendly ExportError
+            raise ExportError("缺少 python-docx 依赖，无法导出 Word (.docx) 文档。") from exc
+        _DOCX_CACHE = {
+            "docx": docx,
+            "WD_STYLE_TYPE": WD_STYLE_TYPE,
+            "WD_TABLE_ALIGNMENT": WD_TABLE_ALIGNMENT,
+            "OxmlElement": OxmlElement,
+            "parse_xml": parse_xml,
+            "nsdecls": nsdecls,
+            "qn": qn,
+            "oxml_parser": oxml_parser,
+            "Pt": Pt,
+            "RGBColor": RGBColor,
+            "_lxml_etree": _lxml_etree,
+        }
+    return _DOCX_CACHE
+
+
+def _create_table_workbook() -> Any:
+    wb_cls = globals().get("Workbook")
+    if wb_cls is not None:
+        return wb_cls()
+    return _create_workbook()
+
+
+def _get_docx_module() -> Any:
+    return globals().get("docx") or _load_docx_symbols()["docx"]
+
+
+def __getattr__(name: str) -> Any:
+    if name == "Workbook":
+        from .exporter import _load_openpyxl_symbols
+
+        val = _load_openpyxl_symbols()["Workbook"]
+        globals()["Workbook"] = val
+        return val
+    if name == "docx":
+        val = _load_docx_symbols()["docx"]
+        globals()["docx"] = val
+        return val
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 _INVALID_SHEET_CHARS_RE = re.compile(r"[\[\]:*?/\\]")
@@ -114,8 +154,7 @@ def sanitize_sheet_name(name: str, used_names_lower: Optional[set[str]] = None) 
 
 
 def _require_docx() -> None:
-    if not _HAS_DOCX:
-        raise ExportError("缺少 python-docx 依赖，无法导出 Word (.docx) 文档。")
+    _load_docx_symbols()
 
 
 def _save_docx_safely(document: Any, output_path: Path) -> Path:
@@ -173,6 +212,9 @@ def _set_docx_table_borders_and_margins(
     table: Any,
     color_hex: str = _WORD_BORDER_COLOR,
 ) -> None:
+    syms = _load_docx_symbols()
+    parse_xml = syms["parse_xml"]
+    nsdecls = syms["nsdecls"]
     tbl_pr = table._tbl.tblPr
     borders = parse_xml(
         f'<w:tblBorders {nsdecls("w")}>'
@@ -198,6 +240,12 @@ def _set_docx_table_borders_and_margins(
 
 def _ensure_docx_table_body_style(doc: Any) -> str:
     """Create a compact shared paragraph style for table body cells once per document."""
+    syms = _load_docx_symbols()
+    WD_STYLE_TYPE = syms["WD_STYLE_TYPE"]
+    Pt = syms["Pt"]
+    RGBColor = syms["RGBColor"]
+    qn = syms["qn"]
+    OxmlElement = syms["OxmlElement"]
     try:
         style = doc.styles[_WORD_TABLE_BODY_STYLE]
         return style.style_id
@@ -224,6 +272,11 @@ def _ensure_docx_table_body_style(doc: Any) -> str:
 
 def _configure_docx_base_styles(doc: Any) -> None:
     """Configure neutral Microsoft YaHei default font for CJK readability."""
+    syms = _load_docx_symbols()
+    Pt = syms["Pt"]
+    RGBColor = syms["RGBColor"]
+    qn = syms["qn"]
+    OxmlElement = syms["OxmlElement"]
     normal = doc.styles["Normal"]
     normal.font.name = "Microsoft YaHei"
     normal.font.size = Pt(10)
@@ -255,6 +308,9 @@ def _append_ooxml_rows(tbl_elem: Any, rows_xml: List[str]) -> None:
     """Parse a batch of ``<w:tr>`` XML strings via ``oxml_parser`` and append to ``<w:tbl>``."""
     if not rows_xml:
         return
+    syms = _load_docx_symbols()
+    _lxml_etree = syms["_lxml_etree"]
+    oxml_parser = syms["oxml_parser"]
     wrapped = (
         f'<w:tbl xmlns:w="{_WORD_W_NS}">'
         + "".join(rows_xml)
@@ -281,10 +337,16 @@ def _add_styled_docx_table(
     """
     max_row_cols = max((len(r) for r in rows), default=0)
     col_count = len(headers) if headers else max_row_cols
+    if col_count > WORD_MAX_COLS:
+        raise ExportError(
+            f"导出数据共 {col_count:,} 列，超出 Word 表格最大列数限制（{WORD_MAX_COLS} 列），"
+            "请改用 Excel (.xlsx) 或 CSV 格式导出。"
+        )
     if col_count == 0:
         doc.add_paragraph("（无列数据）")
         return
 
+    WD_TABLE_ALIGNMENT = _load_docx_symbols()["WD_TABLE_ALIGNMENT"]
     body_style_id = _ensure_docx_table_body_style(doc)
 
     tbl = doc.add_table(rows=0, cols=col_count)
@@ -426,7 +488,7 @@ def export_table_excel(
     target = Path(output_path)
     _check_target_writable(target)
 
-    wb = Workbook()
+    wb = _create_table_workbook()
     ws = wb.active
     ws.title = sanitize_sheet_name(table.name or "数据表")
 
@@ -469,21 +531,30 @@ def export_table_word(
     Word rendering remains fast and responsive.
     """
     _require_docx()
+    display_cols = max(
+        table.col_count,
+        max((len(r) for r in table.rows), default=0),
+    )
+    if display_cols > WORD_MAX_COLS:
+        raise ExportError(
+            f"导出数据共 {display_cols:,} 列，超出 Word 表格最大列数限制（{WORD_MAX_COLS} 列），"
+            "请改用 Excel (.xlsx) 或 CSV 格式导出。"
+        )
+
     target = Path(output_path)
     _check_target_writable(target)
     _check_cancelled(cancel_check)
 
-    doc = docx.Document()
+    syms = _load_docx_symbols()
+    Pt = syms["Pt"]
+    RGBColor = syms["RGBColor"]
+    doc = _get_docx_module().Document()
     _configure_docx_base_styles(doc)
 
     doc_title = sanitize_xml_text(title or table.name or "导出数据表")
     doc.add_heading(doc_title, level=1)
 
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    display_cols = max(
-        table.col_count,
-        max((len(r) for r in table.rows), default=0),
-    )
     meta_p = doc.add_paragraph()
     meta_run = meta_p.add_run(
         f"数据表：{sanitize_xml_text(table.name or '未命名表')}  |  "
@@ -577,7 +648,7 @@ def export_multiple_tables_workbook(
     _check_target_writable(target)
     _check_cancelled(cancel_check)
 
-    wb = Workbook()
+    wb = _create_table_workbook()
 
     if not tables:
         ws = wb.active
@@ -676,7 +747,7 @@ def export_dedup_report_excel(
         if progress_callback:
             progress_callback(step, total_steps)
 
-    wb = Workbook()
+    wb = _create_table_workbook()
     used_names: set[str] = set()
 
     # 1. Overview sheet
@@ -862,7 +933,10 @@ def export_dedup_report_word(
     _check_cancelled(cancel_check)
 
     total_steps = 4
-    doc = docx.Document()
+    syms = _load_docx_symbols()
+    Pt = syms["Pt"]
+    RGBColor = syms["RGBColor"]
+    doc = _get_docx_module().Document()
     _configure_docx_base_styles(doc)
 
     doc.add_heading("多表查重报告", level=1)

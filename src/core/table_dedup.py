@@ -13,7 +13,7 @@ from __future__ import annotations
 import re
 import unicodedata
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from .models import ParseResult
 from .normalizer import extract_part, extract_tags, normalize_width
@@ -316,10 +316,17 @@ def _make_unique_header(candidate: str, existing: set[str]) -> str:
 # ----------------------------------------------------------------------
 
 
+def _raise_if_cancelled(cancel_check: Optional[Callable[[], bool]]) -> None:
+    if cancel_check is not None and cancel_check():
+        raise InterruptedError("操作已取消")
+
+
 def run_multi_table_dedup(
     tables: Sequence[DataTable],
     config: Optional[TableDedupConfig] = None,
     parser_engine: Optional[CodeParser] = None,
+    *,
+    cancel_check: Optional[Callable[[], bool]] = None,
 ) -> TableDedupReport:
     """Analyze duplicates, intersection, and exclusives across one or more DataTables.
 
@@ -329,6 +336,7 @@ def run_multi_table_dedup(
     - ``mode="column_value"``: general-purpose single or composite column-key
       matching with configurable case/whitespace/punctuation normalization.
     """
+    _raise_if_cancelled(cancel_check)
     cfg = config or TableDedupConfig()
     if cfg.mode not in _VALID_DEDUP_MODES:
         raise ValueError(f"不支持的查重模式：{cfg.mode}")
@@ -365,6 +373,7 @@ def run_multi_table_dedup(
     total_rows = 0
 
     for tbl in table_list:
+        _raise_if_cancelled(cancel_check)
         total_rows += tbl.row_count
         key_cols = table_key_indices[tbl.table_id]
         has_spec = table_has_explicit_spec[tbl.table_id]
@@ -372,6 +381,8 @@ def run_multi_table_dedup(
         col_n = len(headers_copy)
 
         for idx_0, raw_row in enumerate(tbl.rows):
+            if idx_0 % 256 == 0:
+                _raise_if_cancelled(cancel_check)
             row_idx_1 = idx_0 + 1
             row_vals = _pad_row(raw_row, col_n) if col_n else [str(v) for v in raw_row]
 
@@ -435,7 +446,9 @@ def run_multi_table_dedup(
     num_tables = len(table_list)
     all_table_ids = {t.table_id for t in table_list}
 
-    for match_key, refs in key_to_rows.items():
+    for idx_g, (match_key, refs) in enumerate(key_to_rows.items()):
+        if idx_g % 256 == 0:
+            _raise_if_cancelled(cancel_check)
         display_key = key_display[match_key]
         distinct_tids = list(dict.fromkeys(r.table_id for r in refs))
         distinct_tnames = [table_name_by_tid.get(tid, "") for tid in distinct_tids]
@@ -526,3 +539,6 @@ def run_multi_table_dedup(
         unique_key_count=len(key_to_rows),
         unrecognized_rows=unrecognized_rows,
     )
+
+
+deduplicate_tables = run_multi_table_dedup

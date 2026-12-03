@@ -12,8 +12,19 @@ import io
 import xml.etree.ElementTree as ET
 import zipfile
 from pathlib import Path
-from typing import Any, Optional, Sequence, Union
+from typing import Any, Callable, Optional, Sequence, Union
 
+from .doc_xlsx_helper import (
+    TRAILING_EMPTY_ROW_LIMIT,
+    check_office_zip_safety,
+    count_uncached_formulas,
+    extract_sheet_matrix,
+    extract_xlsx_merged_ranges,
+    load_openpyxl_workbook,
+    matrix_to_headers_and_rows as _matrix_to_headers_and_rows,
+    raise_if_cancelled,
+    trim_matrix as _trim_matrix,
+)
 from .io_utils import (
     decode_bytes_auto as _decode_bytes_auto,
     format_cell_value as _format_cell_value,
@@ -38,7 +49,6 @@ MAX_OFFICE_FILE_BYTES: int = 150 * 1024 * 1024
 MAX_OFFICE_UNCOMPRESSED_BYTES: int = 500 * 1024 * 1024
 MAX_TEXT_TABLE_FILE_BYTES: int = 200 * 1024 * 1024
 _CSV_SAFE_FIELD_LIMIT: int = 10 * 1024 * 1024
-_OLE2_MAGIC: bytes = b"\xd0\xcf\x11\xe0"
 
 
 def _ensure_csv_field_size_limit() -> None:
@@ -50,167 +60,19 @@ def _ensure_csv_field_size_limit() -> None:
         pass
 
 
-def _check_office_zip_safety(path: Path, label: str) -> bool:
-    """Validate file size, encrypted OLE2 header, and decompressed zip-bomb limits.
-
-    Returns ``True`` if the archive contains worksheet XML formula tags (``<f``),
-    allowing Excel readers to skip uncached-formula scanning on formula-free files.
-    """
-    try:
-        file_size = path.stat().st_size
-    except OSError as exc:
-        raise ValueError(f"无法读取 {label} 文件「{path.name}」：{exc}") from exc
-
-    if file_size > MAX_OFFICE_FILE_BYTES:
-        limit_mb = MAX_OFFICE_FILE_BYTES // (1024 * 1024)
-        raise ValueError(
-            f"{label} 文件「{path.name}」体积过大（超过 {limit_mb} MB 安全上限），已中止读取。"
-        )
-
-    try:
-        with path.open("rb") as fh:
-            head = fh.read(8)
-    except OSError as exc:
-        raise ValueError(f"无法读取 {label} 文件「{path.name}」：{exc}") from exc
-
-    if head.startswith(_OLE2_MAGIC):
-        raise ValueError(
-            f"{label} 文件「{path.name}」已启用密码加密保护或为旧版二进制格式，"
-            "请先解除密码并另存为标准未加密格式后重试。"
-        )
-
-    has_formula_tag = False
-    try:
-        with zipfile.ZipFile(path, "r") as zf:
-            total_uncompressed = 0
-            for info in zf.infolist():
-                total_uncompressed += max(0, int(info.file_size))
-                if total_uncompressed > MAX_OFFICE_UNCOMPRESSED_BYTES:
-                    limit_mb = MAX_OFFICE_UNCOMPRESSED_BYTES // (1024 * 1024)
-                    raise ValueError(
-                        f"{label} 文件「{path.name}」解压后体积超过安全上限（{limit_mb} MB），"
-                        "疑似异常膨胀或压缩炸弹，已拒绝读取。"
-                    )
-            if label == "Excel":
-                for info in zf.infolist():
-                    lower_name = info.filename.lower()
-                    if lower_name.startswith("xl/worksheets/") and lower_name.endswith(".xml"):
-                        # Stream-check in chunks for <f> / <f ...> formula tags.
-                        with zf.open(info, "r") as sheet_fh:
-                            prev = b""
-                            while True:
-                                chunk = sheet_fh.read(65536)
-                                if not chunk:
-                                    break
-                                window = prev + chunk
-                                if b"<f>" in window or b"<f " in window:
-                                    has_formula_tag = True
-                                    break
-                                prev = chunk[-4:]
-                        if has_formula_tag:
-                            break
-    except ValueError:
-        raise
-    except (zipfile.BadZipFile, OSError, EOFError, KeyError) as exc:
-        raise ValueError(f"无法读取 {label} 文件「{path.name}」：{exc}") from exc
-
-    return has_formula_tag
-
-
-def _make_unique_headers(raw_headers: Sequence[str], col_count: int) -> list[str]:
-    """Normalize empty or duplicate headers into clean unique column names.
-
-    Empty headers become ``列1``, ``列2``, ...; duplicate headers become
-    ``标题_2``, ``标题_3``, etc.
-    """
-    target_len = max(col_count, len(raw_headers))
-    used: set[str] = set()
-    result: list[str] = []
-
-    for idx in range(target_len):
-        raw = raw_headers[idx] if idx < len(raw_headers) else ""
-        base = " ".join(str(raw or "").replace("\r\n", "\n").replace("\r", "\n").splitlines()).strip()
-        if not base:
-            base = f"列{idx + 1}"
-
-        candidate = base
-        suffix = 2
-        while candidate in used:
-            candidate = f"{base}_{suffix}"
-            suffix += 1
-        used.add(candidate)
-        result.append(candidate)
-
-    return result
-
-
-def _trim_matrix(matrix: list[list[str]]) -> list[list[str]]:
-    """Trim leading/trailing blank rows, drop all-blank trailing cols, and pad rows uniformly."""
-    if not matrix:
-        return []
-
-    # Strip leading blank rows.
-    start = 0
-    while start < len(matrix) and not any(cell.strip() for cell in matrix[start]):
-        start += 1
-    trimmed_rows = matrix[start:]
-
-    # Strip trailing blank rows.
-    while trimmed_rows and not any(cell.strip() for cell in trimmed_rows[-1]):
-        trimmed_rows.pop()
-
-    if not trimmed_rows:
-        return []
-
-    # Determine rightmost non-empty column across all remaining rows.
-    max_col = 0
-    for row in trimmed_rows:
-        for col_idx in range(len(row) - 1, -1, -1):
-            if row[col_idx].strip():
-                if col_idx + 1 > max_col:
-                    max_col = col_idx + 1
-                break
-
-    if max_col == 0:
-        return []
-
-    normalized: list[list[str]] = []
-    for row in trimmed_rows:
-        if not any(cell.strip() for cell in row[:max_col]):
-            continue
-        padded = [row[i] if i < len(row) else "" for i in range(max_col)]
-        normalized.append(padded)
-
-    return normalized
-
-
-def _matrix_to_headers_and_rows(
-    matrix: list[list[str]],
-    *,
-    has_header: bool = True,
-    header_row: int = 0,
-    single_row_as_data: bool = False,
-) -> tuple[list[str], list[list[str]]]:
-    """Split a trimmed 2D string matrix into normalized `(headers, data_rows)`.
-
-    ``header_row`` is a 0-based index into ``matrix`` (default ``0``, i.e. the
-    first non-empty row). Rows preceding ``header_row`` (such as merged title
-    banners) are skipped cleanly.
-    """
-    if not matrix:
-        return [], []
-
-    hdr_idx = max(0, int(header_row))
-    if hdr_idx >= len(matrix):
-        return [], []
-
-    col_count = max(len(r) for r in matrix)
-    if not has_header or (single_row_as_data and hdr_idx == 0 and len(matrix) == 1):
-        headers = _make_unique_headers([], col_count)
-        return headers, matrix[hdr_idx:]
-
-    headers = _make_unique_headers(matrix[hdr_idx], col_count)
-    return headers, matrix[hdr_idx + 1 :]
+def _check_office_zip_safety(
+    path: Path,
+    label: str,
+    cancel_check: Optional[Callable[[], bool]] = None,
+) -> bool:
+    """Validate file size, encrypted OLE2 header, and actual decompressed zip-bomb limits."""
+    return check_office_zip_safety(
+        path,
+        label,
+        max_file_bytes=MAX_OFFICE_FILE_BYTES,
+        max_uncompressed_bytes=MAX_OFFICE_UNCOMPRESSED_BYTES,
+        cancel_check=cancel_check,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -233,92 +95,35 @@ def _validate_excel_path(path: Path) -> None:
 def _load_openpyxl_workbook(
     path: Path,
     *,
-    read_only: bool = False,
+    read_only: bool = True,
     data_only: bool = True,
     check_safety: bool = True,
+    cancel_check: Optional[Callable[[], bool]] = None,
 ):
-    import openpyxl
-    from openpyxl.utils.exceptions import InvalidFileException
-
     if check_safety:
-        _check_office_zip_safety(path, "Excel")
-
-    try:
-        return openpyxl.load_workbook(
-            filename=str(path),
-            read_only=read_only,
-            data_only=data_only,
-        )
-    except (
-        InvalidFileException,
-        zipfile.BadZipFile,
-        KeyError,
-        OSError,
-        ValueError,
-        EOFError,
-        *_XML_PARSE_ERRORS,
-    ) as exc:
-        raise ValueError(f"无法读取 Excel 文件「{path.name}」：{exc}") from exc
+        _check_office_zip_safety(path, "Excel", cancel_check=cancel_check)
+    raise_if_cancelled(cancel_check)
+    return load_openpyxl_workbook(
+        path,
+        read_only=read_only,
+        data_only=data_only,
+        xml_parse_errors=_XML_PARSE_ERRORS,
+    )
 
 
-def _is_formula_cell_value(value: Any) -> bool:
-    if isinstance(value, str):
-        return value.startswith("=")
-    cls_name = type(value).__name__
-    return cls_name in ("ArrayFormula", "DataTableFormula")
-
-
-def _count_uncached_formulas(ws_values: Any, ws_formulas: Any) -> int:
-    """Count cells where a formula exists in ``ws_formulas`` but cached value is None."""
-    count = 0
-    for val_row, form_row in zip(
-        ws_values.iter_rows(values_only=True),
-        ws_formulas.iter_rows(values_only=True),
-    ):
-        for v_cell, f_cell in zip(val_row, form_row):
-            if v_cell is None and _is_formula_cell_value(f_cell):
-                count += 1
-    return count
-
-
-def list_excel_sheets(path: Union[str, Path]) -> list[str]:
+def list_excel_sheets(
+    path: Union[str, Path],
+    *,
+    cancel_check: Optional[Callable[[], bool]] = None,
+) -> list[str]:
     """Return the ordered list of worksheet names in an `.xlsx`/`.xlsm` workbook."""
     file_path = Path(path)
     _validate_excel_path(file_path)
-    wb = _load_openpyxl_workbook(file_path, read_only=True)
+    wb = _load_openpyxl_workbook(file_path, read_only=True, cancel_check=cancel_check)
     try:
         return list(wb.sheetnames)
     finally:
         wb.close()
-
-
-def _extract_sheet_matrix(ws: Any) -> list[list[str]]:
-    """Read an openpyxl worksheet into a 2D list of formatted strings.
-
-    Propagates values for single-column vertical merges in data rows so
-    grouped category columns remain populated without smearing horizontal
-    title banners across header columns.
-    """
-    raw_rows: list[list[str]] = [
-        [_format_cell_value(cell) for cell in row]
-        for row in ws.iter_rows(values_only=True)
-    ]
-
-    # Propagate vertical-only merged cells (same column, spanning multiple rows).
-    merged_ranges = getattr(ws, "merged_cells", None)
-    if merged_ranges is not None and raw_rows:
-        for rng in merged_ranges.ranges:
-            if rng.min_col == rng.max_col and rng.max_row > rng.min_row:
-                r0 = rng.min_row - 1
-                c0 = rng.min_col - 1
-                if r0 < len(raw_rows) and c0 < len(raw_rows[r0]):
-                    top_val = raw_rows[r0][c0]
-                    if top_val:
-                        for r_idx in range(r0 + 1, min(rng.max_row, len(raw_rows))):
-                            if c0 < len(raw_rows[r_idx]) and not raw_rows[r_idx][c0]:
-                                raw_rows[r_idx][c0] = top_val
-
-    return raw_rows
 
 
 def read_excel_tables(
@@ -326,18 +131,25 @@ def read_excel_tables(
     sheet_names: Optional[Sequence[str]] = None,
     has_header: bool = True,
     header_row: int = 0,
+    *,
+    cancel_check: Optional[Callable[[], bool]] = None,
 ) -> list[DataTable]:
     """Load one or more worksheets from an `.xlsx`/`.xlsm` workbook into `DataTable`s."""
     file_path = Path(path)
     _validate_excel_path(file_path)
-    has_formulas = _check_office_zip_safety(file_path, "Excel")
+    has_formulas = _check_office_zip_safety(file_path, "Excel", cancel_check=cancel_check)
+    raise_if_cancelled(cancel_check)
 
     wb = _load_openpyxl_workbook(
-        file_path, read_only=False, data_only=True, check_safety=False
+        file_path, read_only=True, data_only=True, check_safety=False, cancel_check=cancel_check
     )
     wb_formulas = (
         _load_openpyxl_workbook(
-            file_path, read_only=True, data_only=False, check_safety=False
+            file_path,
+            read_only=True,
+            data_only=False,
+            check_safety=False,
+            cancel_check=cancel_check,
         )
         if has_formulas
         else None
@@ -356,13 +168,25 @@ def read_excel_tables(
         else:
             target_sheets = available
 
+        merged_by_sheet = extract_xlsx_merged_ranges(
+            file_path, target_sheets, cancel_check=cancel_check
+        )
+
         for sheet_name in target_sheets:
+            raise_if_cancelled(cancel_check)
             ws = wb[sheet_name]
             uncached_count = 0
             if wb_formulas is not None and sheet_name in wb_formulas.sheetnames:
-                uncached_count = _count_uncached_formulas(ws, wb_formulas[sheet_name])
+                uncached_count = count_uncached_formulas(
+                    ws, wb_formulas[sheet_name], cancel_check=cancel_check
+                )
 
-            raw_matrix = _extract_sheet_matrix(ws)
+            raw_matrix = extract_sheet_matrix(
+                ws,
+                _format_cell_value,
+                merged_ranges=merged_by_sheet.get(sheet_name, ()),
+                cancel_check=cancel_check,
+            )
             trimmed = _trim_matrix(raw_matrix)
             if not trimmed:
                 continue
@@ -395,7 +219,7 @@ def read_excel_tables(
                     },
                 )
             )
-    except ValueError:
+    except (ValueError, InterruptedError):
         raise
     except (zipfile.BadZipFile, KeyError, OSError, EOFError, *_XML_PARSE_ERRORS) as exc:
         raise ValueError(f"无法读取 Excel 文件「{file_path.name}」：{exc}") from exc
@@ -410,18 +234,16 @@ def read_excel_tables(
 def extract_excel_text_items(
     path: Union[str, Path],
     sheet_names: Optional[Sequence[str]] = None,
+    *,
+    cancel_check: Optional[Callable[[], bool]] = None,
 ) -> list[dict[str, Any]]:
-    """Extract non-empty rows/cells from an Excel workbook with `工作表名 行R` locators.
-
-    Uses ``read_only=True`` streaming mode for low memory footprint on large
-    workbooks. Multi-line cells in single-cell rows are emitted line-by-line;
-    multi-column rows are joined cleanly with ``" | "`` while keeping raw cell
-    values in ``cells``.
-    """
+    """Extract non-empty rows/cells from an Excel workbook with `工作表名 行R` locators."""
     file_path = Path(path)
     _validate_excel_path(file_path)
 
-    wb = _load_openpyxl_workbook(file_path, read_only=True, data_only=True)
+    wb = _load_openpyxl_workbook(
+        file_path, read_only=True, data_only=True, cancel_check=cancel_check
+    )
     items: list[dict[str, Any]] = []
     try:
         available = list(wb.sheetnames)
@@ -435,12 +257,20 @@ def extract_excel_text_items(
             target_sheets = available
 
         for sheet_name in target_sheets:
+            raise_if_cancelled(cancel_check)
             ws = wb[sheet_name]
+            empty_streak = 0
             for row_idx, row in enumerate(ws.iter_rows(values_only=True), start=1):
+                if row_idx % 256 == 0:
+                    raise_if_cancelled(cancel_check)
                 formatted_cells = [_format_cell_value(cell) for cell in row]
                 non_empty = [c for c in formatted_cells if c]
                 if not non_empty:
+                    empty_streak += 1
+                    if empty_streak >= TRAILING_EMPTY_ROW_LIMIT:
+                        break
                     continue
+                empty_streak = 0
 
                 location = f"{sheet_name} 行{row_idx}"
                 if len(non_empty) == 1 and "\n" in non_empty[0]:
@@ -471,7 +301,7 @@ def extract_excel_text_items(
                             "source_type": "excel",
                         }
                     )
-    except ValueError:
+    except (ValueError, InterruptedError):
         raise
     except (zipfile.BadZipFile, KeyError, OSError, EOFError, *_XML_PARSE_ERRORS) as exc:
         raise ValueError(f"无法读取 Excel 文件「{file_path.name}」：{exc}") from exc
@@ -498,11 +328,16 @@ def _validate_word_path(path: Path) -> None:
         raise ValueError(f"不支持的 Word 扩展名「{ext}」，请提供 .docx 文件。")
 
 
-def _load_docx_document(path: Path) -> Any:
+def _load_docx_document(
+    path: Path,
+    *,
+    cancel_check: Optional[Callable[[], bool]] = None,
+) -> Any:
     import docx
     from docx.opc.exceptions import PackageNotFoundError
 
-    _check_office_zip_safety(path, "Word")
+    _check_office_zip_safety(path, "Word", cancel_check=cancel_check)
+    raise_if_cancelled(cancel_check)
     try:
         return docx.Document(str(path))
     except (
@@ -522,16 +357,16 @@ def _clean_word_text(text: str) -> str:
     return str(text or "").replace("\r\n", "\n").replace("\r", "\n").strip()
 
 
-def _extract_word_table_matrix(table: Any) -> list[list[str]]:
-    """Convert a `python-docx` Table into a 2D matrix with merged-cell handling.
-
-    Horizontally merged cells within the same row emit their value once in the
-    leftmost grid column and ``""`` in subsequent spanned columns so column
-    indices stay aligned. Vertically merged cells retain their text in each
-    spanned row so tabular category fields remain intact.
-    """
+def _extract_word_table_matrix(
+    table: Any,
+    *,
+    cancel_check: Optional[Callable[[], bool]] = None,
+) -> list[list[str]]:
+    """Convert a `python-docx` Table into a 2D matrix with merged-cell handling."""
     matrix: list[list[str]] = []
-    for row in table.rows:
+    for row_idx, row in enumerate(table.rows):
+        if row_idx % 128 == 0:
+            raise_if_cancelled(cancel_check)
         seen_tcs_in_row: set[Any] = set()
         row_vals: list[str] = []
         for cell in row.cells:
@@ -581,17 +416,21 @@ def list_word_tables_info(
     path: Union[str, Path],
     *,
     include_nested_tables: bool = False,
+    cancel_check: Optional[Callable[[], bool]] = None,
 ) -> list[dict[str, Any]]:
     """Return lightweight metadata for embedded tables in a ``.docx`` document."""
     file_path = Path(path)
     _validate_word_path(file_path)
-    doc = _load_docx_document(file_path)
+    doc = _load_docx_document(file_path, cancel_check=cancel_check)
     infos: list[dict[str, Any]] = []
     for tbl_idx, word_table in enumerate(doc.tables, start=1):
+        raise_if_cancelled(cancel_check)
         for top_idx, label, tbl_obj in _iter_word_tables(
             word_table, f"表格{tbl_idx}", tbl_idx, include_nested=include_nested_tables
         ):
-            trimmed = _trim_matrix(_extract_word_table_matrix(tbl_obj))
+            trimmed = _trim_matrix(
+                _extract_word_table_matrix(tbl_obj, cancel_check=cancel_check)
+            )
             if not trimmed:
                 continue
             preview = " | ".join(c for c in trimmed[0][:4] if c)[:80]
@@ -614,12 +453,14 @@ def read_word_tables(
     header_row: int = 0,
     include_nested_tables: bool = False,
     table_indices: Optional[Sequence[int]] = None,
+    *,
+    cancel_check: Optional[Callable[[], bool]] = None,
 ) -> list[DataTable]:
     """Extract embedded tables (and optionally nested tables / body paragraphs) from `.docx`."""
     file_path = Path(path)
     _validate_word_path(file_path)
 
-    doc = _load_docx_document(file_path)
+    doc = _load_docx_document(file_path, cancel_check=cancel_check)
     tables: list[DataTable] = []
     allowed_indices: Optional[set[int]] = (
         {int(i) for i in table_indices} if table_indices is not None else None
@@ -627,6 +468,7 @@ def read_word_tables(
 
     try:
         for tbl_idx, word_table in enumerate(doc.tables, start=1):
+            raise_if_cancelled(cancel_check)
             if allowed_indices is not None and tbl_idx not in allowed_indices:
                 continue
             for top_idx, sheet_label, tbl_obj in _iter_word_tables(
@@ -635,7 +477,8 @@ def read_word_tables(
                 tbl_idx,
                 include_nested=include_nested_tables,
             ):
-                raw_matrix = _extract_word_table_matrix(tbl_obj)
+                raise_if_cancelled(cancel_check)
+                raw_matrix = _extract_word_table_matrix(tbl_obj, cancel_check=cancel_check)
                 trimmed = _trim_matrix(raw_matrix)
                 if not trimmed:
                     continue
@@ -670,7 +513,9 @@ def read_word_tables(
 
         if include_paragraphs_as_table or (not tables and allowed_indices is None):
             para_rows: list[list[str]] = []
-            for para in doc.paragraphs:
+            for idx, para in enumerate(doc.paragraphs):
+                if idx % 256 == 0:
+                    raise_if_cancelled(cancel_check)
                 cleaned = _clean_word_text(para.text)
                 if not cleaned:
                     continue
@@ -694,7 +539,7 @@ def read_word_tables(
                         },
                     )
                 )
-    except ValueError:
+    except (ValueError, InterruptedError):
         raise
     except (zipfile.BadZipFile, KeyError, OSError, EOFError, *_XML_PARSE_ERRORS) as exc:
         raise ValueError(f"无法读取 Word 文件「{file_path.name}」：{exc}") from exc
@@ -702,20 +547,22 @@ def read_word_tables(
     return tables
 
 
-def extract_word_text_items(path: Union[str, Path]) -> list[dict[str, Any]]:
-    """Extract paragraphs, table cells (`表格N 行R列C`), and headers/footers from `.docx`.
-
-    Deduplicates merged `<w:tc>` table cells so merged text is emitted once.
-    """
+def extract_word_text_items(
+    path: Union[str, Path],
+    *,
+    cancel_check: Optional[Callable[[], bool]] = None,
+) -> list[dict[str, Any]]:
+    """Extract paragraphs, table cells (`表格N 行R列C`), and headers/footers from `.docx`."""
     file_path = Path(path)
     _validate_word_path(file_path)
 
-    doc = _load_docx_document(file_path)
+    doc = _load_docx_document(file_path, cancel_check=cancel_check)
     items: list[dict[str, Any]] = []
 
-    # 1. Body paragraphs.
     para_num = 0
-    for para in doc.paragraphs:
+    for idx, para in enumerate(doc.paragraphs):
+        if idx % 256 == 0:
+            raise_if_cancelled(cancel_check)
         cleaned = _clean_word_text(para.text)
         if not cleaned:
             continue
@@ -733,10 +580,11 @@ def extract_word_text_items(path: Union[str, Path]) -> list[dict[str, Any]]:
                     }
                 )
 
-    # 2. Embedded tables (with merged-cell deduplication & nested table support).
     def _collect_word_table(tbl, tbl_label: str, tbl_idx: int) -> None:
         seen_tcs: set[Any] = set()
         for row_idx, row in enumerate(tbl.rows, start=1):
+            if row_idx % 128 == 0:
+                raise_if_cancelled(cancel_check)
             for col_idx, cell in enumerate(row.cells, start=1):
                 tc = cell._tc
                 if tc in seen_tcs:
@@ -763,11 +611,12 @@ def extract_word_text_items(path: Union[str, Path]) -> list[dict[str, Any]]:
                     _collect_word_table(nested_tbl, f"{tbl_label}.{nested_idx}", tbl_idx)
 
     for tbl_idx, word_table in enumerate(doc.tables, start=1):
+        raise_if_cancelled(cancel_check)
         _collect_word_table(word_table, f"表格{tbl_idx}", tbl_idx)
 
-    # 3. Section headers and footers (deduplicating linked XML elements).
     seen_hf_elements: set[Any] = set()
     for sec_idx, section in enumerate(doc.sections, start=1):
+        raise_if_cancelled(cancel_check)
         hf_candidates = [
             ("页眉", "header", section.header),
             ("页眉(首页)", "header", section.first_page_header),
@@ -850,7 +699,6 @@ def _sniff_delimiter(text: str, default: str = ",") -> str:
     except csv.Error:
         pass
 
-    # Fallback heuristic: pick the delimiter with highest consistent per-line count.
     best_delim = default
     best_score = 0
     for cand in ("\t", ",", ";"):
@@ -869,8 +717,11 @@ def read_csv_table(
     has_header: bool = True,
     delimiter: Optional[str] = None,
     header_row: int = 0,
+    *,
+    cancel_check: Optional[Callable[[], bool]] = None,
 ) -> DataTable:
     """Read a CSV/TSV/EFU file with automatic encoding and delimiter detection."""
+    raise_if_cancelled(cancel_check)
     file_path = Path(path)
     if not file_path.is_file():
         raise FileNotFoundError(f"找不到 CSV 文件：{file_path}")
@@ -883,6 +734,7 @@ def read_csv_table(
         )
 
     raw_bytes = file_path.read_bytes()
+    raise_if_cancelled(cancel_check)
     text, encoding = _decode_bytes_auto(raw_bytes)
     if "\x00" in text:
         text = text.replace("\x00", "")
@@ -893,7 +745,11 @@ def read_csv_table(
     _ensure_csv_field_size_limit()
     try:
         reader = csv.reader(io.StringIO(text), delimiter=detected_delim)
-        raw_matrix = [[_format_cell_value(cell) for cell in row] for row in reader]
+        raw_matrix: list[list[str]] = []
+        for idx, row in enumerate(reader):
+            if idx % 256 == 0:
+                raise_if_cancelled(cancel_check)
+            raw_matrix.append([_format_cell_value(cell) for cell in row])
     except csv.Error as exc:
         raise ValueError(f"无法解析 CSV 文件「{file_path.name}」：{exc}") from exc
 
@@ -932,13 +788,11 @@ def read_csv_table(
 def read_txt_as_table(
     path: Union[str, Path],
     parser_engine: Optional[Any] = None,
+    *,
+    cancel_check: Optional[Callable[[], bool]] = None,
 ) -> DataTable:
-    """Load a TXT/log/tree file into a structured `DataTable`.
-
-    When `parser_engine` (e.g. `CodeParser`) is provided, scans and parses the
-    file into columns: ``标准编码 / 前缀分类 / 数字编号 / 标签 / 分集 / 原始文本 / 来源``.
-    Otherwise loads non-empty lines into ``原始文本 / 来源``.
-    """
+    """Load a TXT/log/tree file into a structured `DataTable`."""
+    raise_if_cancelled(cancel_check)
     file_path = Path(path)
     if not file_path.is_file():
         raise FileNotFoundError(f"找不到文本文件：{file_path}")
@@ -954,7 +808,11 @@ def read_txt_as_table(
         from .scanner import scan_file
 
         scanned = scan_file(file_path)
-        parsed = parser_engine.parse_items(scanned, ignore_companions=True)
+        raise_if_cancelled(cancel_check)
+        parsed = parser_engine.parse_items(
+            scanned, ignore_companions=True, cancel_check=cancel_check
+        )
+        raise_if_cancelled(cancel_check)
         headers = ["标准编码", "前缀分类", "数字编号", "标签", "分集", "原始文本", "来源"]
         rows = [
             [
@@ -976,13 +834,11 @@ def read_txt_as_table(
             source_path=str(file_path),
             sheet_name="",
             source_type="txt",
-            metadata={
-                "file_name": file_path.name,
-                "parsed": True,
-            },
+            metadata={"file_name": file_path.name, "parsed": True},
         )
 
     raw_bytes = file_path.read_bytes()
+    raise_if_cancelled(cancel_check)
     text, encoding = _decode_bytes_auto(raw_bytes)
     lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
     headers = ["原始文本", "来源"]
@@ -995,11 +851,7 @@ def read_txt_as_table(
         source_path=str(file_path),
         sheet_name="",
         source_type="txt",
-        metadata={
-            "file_name": file_path.name,
-            "encoding": encoding,
-            "parsed": False,
-        },
+        metadata={"file_name": file_path.name, "encoding": encoding, "parsed": False},
     )
 
 
@@ -1011,8 +863,11 @@ def read_txt_as_table(
 def read_database_as_table(
     db_repo: Any,
     name: str = "当前数据总库",
+    *,
+    cancel_check: Optional[Callable[[], bool]] = None,
 ) -> DataTable:
     """Load all records from a `DatabaseRepository` into an in-memory `DataTable`."""
+    raise_if_cancelled(cancel_check)
     records = db_repo.query_records(sort_by="id", sort_desc=False)
     headers = [
         "记录ID",
@@ -1029,7 +884,9 @@ def read_database_as_table(
         "入库时间",
     ]
     rows: list[list[str]] = []
-    for rec in records:
+    for idx, rec in enumerate(records):
+        if idx % 256 == 0:
+            raise_if_cancelled(cancel_check)
         rows.append(
             [
                 str(rec.id) if rec.id is not None else "",
@@ -1056,15 +913,12 @@ def read_database_as_table(
         source_path=db_path,
         sheet_name="",
         source_type="database",
-        metadata={
-            "db_path": db_path,
-            "record_count": len(rows),
-        },
+        metadata={"db_path": db_path, "record_count": len(rows)},
     )
 
 
 # ---------------------------------------------------------------------------
-# Unified Dispatcher
+# Unified Dispatchers
 # ---------------------------------------------------------------------------
 
 
@@ -1078,12 +932,10 @@ def load_tables_from_file(
     include_nested_tables: bool = False,
     table_indices: Optional[Sequence[int]] = None,
     parser_engine: Optional[Any] = None,
+    cancel_check: Optional[Callable[[], bool]] = None,
 ) -> list[DataTable]:
-    """Dispatch a file by extension and return one or more normalized `DataTable`s.
-
-    Supported formats: `.xlsx`, `.xlsm`, `.docx`, `.csv`, `.tsv`, `.efu`, `.txt`, `.log`.
-    Legacy `.xls` and `.doc` files raise a user-friendly `ValueError`.
-    """
+    """Dispatch a file by extension and return one or more normalized `DataTable`s."""
+    raise_if_cancelled(cancel_check)
     file_path = Path(path)
     if not file_path.exists():
         raise FileNotFoundError(f"找不到文件：{file_path}")
@@ -1095,6 +947,7 @@ def load_tables_from_file(
             sheet_names=sheet_names,
             has_header=has_header,
             header_row=header_row,
+            cancel_check=cancel_check,
         )
     if ext == ".xls":
         raise ValueError(
@@ -1108,6 +961,7 @@ def load_tables_from_file(
             header_row=header_row,
             include_nested_tables=include_nested_tables,
             table_indices=table_indices,
+            cancel_check=cancel_check,
         )
     if ext == ".doc":
         raise ValueError(
@@ -1119,11 +973,38 @@ def load_tables_from_file(
                 file_path,
                 has_header=has_header,
                 header_row=header_row,
+                cancel_check=cancel_check,
             )
         ]
     if ext in {".txt", ".log"}:
-        return [read_txt_as_table(file_path, parser_engine=parser_engine)]
+        return [
+            read_txt_as_table(
+                file_path, parser_engine=parser_engine, cancel_check=cancel_check
+            )
+        ]
 
     raise ValueError(
         f"暂不支持的文件格式「{ext or '无扩展名'}」，支持 .xlsx/.xlsm/.docx/.csv/.tsv/.txt/.log。"
     )
+
+
+def read_document_lines(
+    path: Union[str, Path],
+    *,
+    cancel_check: Optional[Callable[[], bool]] = None,
+) -> list[str]:
+    """Read non-empty text lines from Excel/Word/text files with cancellation support."""
+    raise_if_cancelled(cancel_check)
+    file_path = Path(path)
+    ext = file_path.suffix.lower()
+    if ext in {".xlsx", ".xlsm"}:
+        return [it["text"] for it in extract_excel_text_items(file_path, cancel_check=cancel_check)]
+    if ext == ".docx":
+        return [it["text"] for it in extract_word_text_items(file_path, cancel_check=cancel_check)]
+    raw_bytes = file_path.read_bytes()
+    raise_if_cancelled(cancel_check)
+    text, _ = _decode_bytes_auto(raw_bytes)
+    return [ln.strip() for ln in text.splitlines() if ln.strip()]
+
+
+read_document_tables = load_tables_from_file

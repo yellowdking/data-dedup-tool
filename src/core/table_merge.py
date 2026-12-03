@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from .database import DatabaseRepository
 from .dedup import commit_preview, preview_import
@@ -38,6 +38,7 @@ from .table_dedup import (
     _find_common_headers,
     _make_unique_header,
     _pad_row,
+    _raise_if_cancelled,
     _resolve_explicit_key_columns,
     _resolve_table_key_columns,
 )
@@ -309,6 +310,7 @@ def _merge_vertical(
     tables: Sequence[DataTable],
     cfg: TableMergeConfig,
     parser: Optional[CodeParser],
+    cancel_check: Optional[Callable[[], bool]] = None,
 ) -> TableMergeResult:
     """Execute ``union_all`` or ``union_dedup`` vertical merge."""
     data_headers, col_map = _compute_vertical_schema(tables, cfg.align_mode)
@@ -326,6 +328,7 @@ def _merge_vertical(
     total_input_rows = 0
 
     for tbl in tables:
+        _raise_if_cancelled(cancel_check)
         total_input_rows += tbl.row_count
         mapping = col_map[tbl.table_id]
         headers_copy = list(tbl.headers)
@@ -349,6 +352,8 @@ def _merge_vertical(
             )
 
         for idx_0, raw_row in enumerate(tbl.rows):
+            if idx_0 % 256 == 0:
+                _raise_if_cancelled(cancel_check)
             row_idx_1 = idx_0 + 1
             row_vals = _pad_row(raw_row, col_n) if col_n else [str(v) for v in raw_row]
             aligned = [
@@ -476,7 +481,9 @@ def _merge_vertical(
     dropped_refs: List[TableRowRef] = []
     dup_groups_merged = 0
 
-    for kind, payload in slots:
+    for idx_s, (kind, payload) in enumerate(slots):
+        if idx_s % 256 == 0:
+            _raise_if_cancelled(cancel_check)
         if kind == "raw":
             e: _AlignedRowEntry = payload
             out_rows.append(
@@ -564,6 +571,7 @@ def _extract_join_entries(
     cfg: TableMergeConfig,
     parser: Optional[CodeParser],
     common_headers: Sequence[str],
+    cancel_check: Optional[Callable[[], bool]] = None,
 ) -> List[_JoinRowRecord]:
     """Extract normalized join keys and padded cell lists for every row of ``tbl``."""
     headers_copy = list(tbl.headers)
@@ -583,6 +591,8 @@ def _extract_join_entries(
 
     records: List[_JoinRowRecord] = []
     for idx_0, raw_row in enumerate(tbl.rows):
+        if idx_0 % 256 == 0:
+            _raise_if_cancelled(cancel_check)
         row_idx_1 = idx_0 + 1
         vals = _pad_row(raw_row, col_n)
         parsed_code = ""
@@ -652,6 +662,7 @@ def _merge_join(
     tables: Sequence[DataTable],
     cfg: TableMergeConfig,
     parser: Optional[CodeParser],
+    cancel_check: Optional[Callable[[], bool]] = None,
 ) -> TableMergeResult:
     """Execute horizontal left/inner/outer join anchored on primary table."""
     if cfg.join_type not in _VALID_JOIN_TYPES:
@@ -697,7 +708,9 @@ def _merge_join(
                 data_headers.append(h)
                 used_headers.add(h)
 
-    working = _extract_join_entries(primary, cfg, active_parser, common_headers)
+    working = _extract_join_entries(
+        primary, cfg, active_parser, common_headers, cancel_check=cancel_check
+    )
     current_width = primary.col_count
     all_input_refs: List[TableRowRef] = [w.origin_refs[0] for w in working]
 
@@ -711,7 +724,10 @@ def _merge_join(
     _guard_row_limit(len(working))
 
     for sec in secondaries:
-        sec_entries = _extract_join_entries(sec, cfg, active_parser, common_headers)
+        _raise_if_cancelled(cancel_check)
+        sec_entries = _extract_join_entries(
+            sec, cfg, active_parser, common_headers, cancel_check=cancel_check
+        )
         all_input_refs.extend(s_rec.origin_refs[0] for s_rec in sec_entries)
         sec_width = sec.col_count
         sec_index: Dict[Tuple[str, ...], List[Tuple[int, _JoinRowRecord]]] = {}
@@ -722,7 +738,9 @@ def _merge_join(
         matched_sec_positions: set[int] = set()
         next_working: List[_JoinRowRecord] = []
 
-        for left_rec in working:
+        for idx_l, left_rec in enumerate(working):
+            if idx_l % 256 == 0:
+                _raise_if_cancelled(cancel_check)
             matches = sec_index.get(left_rec.match_key, []) if left_rec.match_key else []
             if matches:
                 chosen_matches = matches[:1] if match_mode == JOIN_MATCH_FIRST else matches
@@ -841,8 +859,11 @@ def merge_tables(
     tables: Sequence[DataTable],
     config: Optional[TableMergeConfig] = None,
     parser_engine: Optional[CodeParser] = None,
+    *,
+    cancel_check: Optional[Callable[[], bool]] = None,
 ) -> TableMergeResult:
     """Merge multiple ``DataTable`` instances vertically or horizontally."""
+    _raise_if_cancelled(cancel_check)
     cfg = config or TableMergeConfig()
     if cfg.mode not in _VALID_MERGE_MODES:
         raise ValueError(f"不支持的合并模式：{cfg.mode}")
@@ -876,8 +897,8 @@ def merge_tables(
         )
 
     if cfg.mode in (MERGE_MODE_UNION_ALL, MERGE_MODE_UNION_DEDUP):
-        return _merge_vertical(table_list, cfg, parser_engine)
-    return _merge_join(table_list, cfg, parser_engine)
+        return _merge_vertical(table_list, cfg, parser_engine, cancel_check=cancel_check)
+    return _merge_join(table_list, cfg, parser_engine, cancel_check=cancel_check)
 
 
 # ----------------------------------------------------------------------
@@ -911,8 +932,10 @@ def import_table_to_database(
     *,
     skip_existing: bool = True,
     fallback_scan_all: bool = True,
+    cancel_check: Optional[Callable[[], bool]] = None,
 ) -> Dict[str, Any]:
     """Convert a ``DataTable`` into ``DataRecord``s and write them to ``DatabaseRepository``."""
+    _raise_if_cancelled(cancel_check)
     parser = parser_engine or CodeParser()
     eff_source_name = (source_name or table.name or "表格导入").strip()
     eff_source_type = table.source_type or "merged"
@@ -964,6 +987,8 @@ def import_table_to_database(
     col_n = table.col_count
 
     for idx_0, raw_row in enumerate(table.rows):
+        if idx_0 % 256 == 0:
+            _raise_if_cancelled(cancel_check)
         row_idx_1 = idx_0 + 1
         row_vals = _pad_row(raw_row, col_n) if col_n else [str(v) for v in raw_row]
         joined_row = " | ".join(v.strip() for v in row_vals if v.strip())
