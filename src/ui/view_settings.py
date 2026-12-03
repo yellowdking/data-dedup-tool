@@ -12,6 +12,7 @@ from PySide6.QtGui import QColor, QDesktopServices, QFont
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
+    QComboBox,
     QDialog,
     QFrame,
     QHBoxLayout,
@@ -83,24 +84,27 @@ _TESTER_SPECS: tuple[ColumnSpec, ...] = (
 )
 
 
-def _compact_btn(
-    text: str,
-    slot,
-    *,
-    variant: str = "",
-    icon_size: int = 0,
-    tooltip: str = "",
-) -> QPushButton:
+def _compact_btn(text: str, slot, *, variant: str = "", icon_size: int = 0) -> QPushButton:
     btn = QPushButton(text)
     btn.setProperty("compact", True)
     if variant:
         btn.setProperty("variant", variant)
     if icon_size > 0:
         btn.setIconSize(QSize(icon_size, icon_size))
-    if tooltip:
-        btn.setToolTip(tooltip)
     btn.clicked.connect(slot)
     return btn
+
+
+def _make_option_combo(items: tuple[tuple[str, str], ...], current: str, width: int, slot) -> QComboBox:
+    combo = QComboBox()
+    for label, value in items:
+        combo.addItem(label, value)
+    combo.setFixedWidth(width)
+    idx = combo.findData(current)
+    if idx >= 0:
+        combo.setCurrentIndex(idx)
+    combo.currentIndexChanged.connect(slot)
+    return combo
 
 
 class SettingsView(QWidget):
@@ -123,6 +127,7 @@ class SettingsView(QWidget):
         self.ctx.db_switched.connect(self._on_db_switched)
         self.ctx.data_changed.connect(self._on_data_changed)
         self.ctx.settings_changed.connect(self._sync_settings_ui)
+        self.ctx.appearance_changed.connect(self._sync_settings_ui)
         self.ctx.theme_changed.connect(self.apply_theme)
 
     def _setup_ui(self) -> None:
@@ -150,15 +155,18 @@ class SettingsView(QWidget):
     # Lifecycle, lazy refresh & theme
     # ------------------------------------------------------------------
 
-    def shutdown(self) -> None:
+    def cancel_active_workers(self) -> None:
         self._test_timer.stop()
+        _stop_worker_safely(self._db_worker)
+        self._db_worker = None
+
+    def shutdown(self) -> None:
+        self.cancel_active_workers()
         if self._tester_header_mgr is not None:
             try:
                 self._tester_header_mgr.flush()
             except RuntimeError:
                 pass
-        _stop_worker_safely(self._db_worker)
-        self._db_worker = None
 
     def focus_search(self) -> None:
         if self._tabs.currentIndex() == 0:
@@ -200,6 +208,15 @@ class SettingsView(QWidget):
             w.blockSignals(True)
             w.setChecked(val)
             w.blockSignals(False)
+        for combo, target in (
+            (self._combo_ui_preset, getattr(self.ctx.config, "ui_preset", "linear")),
+            (self._combo_table_density, getattr(self.ctx.config, "table_density", "comfortable")),
+        ):
+            combo.blockSignals(True)
+            idx = combo.findData(target)
+            if idx >= 0:
+                combo.setCurrentIndex(idx)
+            combo.blockSignals(False)
         self._spin_backup_keep.blockSignals(True)
         self._spin_backup_keep.setValue(max(1, int(self.ctx.config.backup_keep_count)))
         self._spin_backup_keep.blockSignals(False)
@@ -266,12 +283,9 @@ class SettingsView(QWidget):
 
         header = QHBoxLayout()
         header.setSpacing(8)
-        lbl = QLabel("输入单行或多行文件名或路径，实时查看清洗结果、标准编码与匹配规则")
-        lbl.setProperty("role", "subtitle")
-        header.addWidget(lbl)
         header.addStretch()
         header.addWidget(_compact_btn("填入示例", self._fill_tester_samples))
-        self._btn_run_test = _compact_btn("立即解析测试", self.run_parser_test, variant="primary", icon_size=14)
+        self._btn_run_test = _compact_btn("立即解析", self.run_parser_test, variant="primary", icon_size=14)
         header.addWidget(self._btn_run_test)
         layout.addLayout(header)
 
@@ -365,7 +379,7 @@ class SettingsView(QWidget):
                 self._test_table.setItem(row_idx, 0, QTableWidgetItem(line))
                 self._test_table.setItem(row_idx, 1, QTableWidgetItem(res.cleaned_text or "-"))
 
-                code_item = QTableWidgetItem(res.canonical_code if res.recognized else "（未识别）")
+                code_item = QTableWidgetItem(res.canonical_code if res.recognized else "未识别")
                 code_item.setData(Qt.ItemDataRole.UserRole, bool(res.recognized))
                 if res.recognized:
                     code_item.setFont(mono)
@@ -386,7 +400,7 @@ class SettingsView(QWidget):
 
         if truncated:
             self._test_notice_label.setText(
-                f"输入共 {len(lines):,} 行，实时预览已截断为前 {_MAX_TEST_PREVIEW_ROWS} 条解析结果以保证流畅响应"
+                f"共 {len(lines):,} 行，仅预览前 {_MAX_TEST_PREVIEW_ROWS} 条"
             )
             self._test_notice_label.setVisible(True)
         else:
@@ -405,12 +419,9 @@ class SettingsView(QWidget):
 
         tb = QHBoxLayout()
         tb.setSpacing(8)
-        lbl = QLabel("规则按优先级数字从小到大执行；双击自定义规则行可直接编辑")
-        lbl.setProperty("role", "subtitle")
-        tb.addWidget(lbl)
         tb.addStretch()
 
-        self._btn_add_rule = _compact_btn("新增自定义规则", self._add_rule, variant="primary", icon_size=14)
+        self._btn_add_rule = _compact_btn("新增规则", self._add_rule, variant="primary", icon_size=14)
         self._btn_edit_rule = _compact_btn("编辑选中", self._edit_selected_rule, icon_size=14)
         self._btn_del_rule = _compact_btn("删除规则", self._delete_selected_rule, variant="danger-outline", icon_size=14)
         tb.addWidget(self._btn_add_rule)
@@ -427,8 +438,10 @@ class SettingsView(QWidget):
         self._rules_table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self._rules_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         enhance_table_view(self._rules_table, theme=theme, row_height=34, header_height=34)
+        self._rules_table.setSortingEnabled(False)
 
         hh = self._rules_table.horizontalHeader()
+        hh.setSortIndicatorShown(False)
         hh.setStretchLastSection(True)
         hh.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
         for col, width in ((0, 56), (1, 64), (2, 82), (3, 175), (4, 280), (5, 110)):
@@ -550,7 +563,7 @@ class SettingsView(QWidget):
             self.ctx.notify("请先选择一条规则", "warning")
             return
         if rule.is_builtin:
-            self.ctx.notify("内置规则不可修改内容，可勾选启停或新建更高优先级的自定义规则覆盖", "info")
+            self.ctx.notify("内置规则不可编辑", "info")
             return
         dlg = RuleEditorDialog(rule=rule, parent=self)
         if dlg.exec() != QDialog.DialogCode.Accepted:
@@ -571,7 +584,7 @@ class SettingsView(QWidget):
             self.ctx.notify("请先选择要删除的自定义规则", "warning")
             return
         if rule.is_builtin:
-            self.ctx.notify("内置规则不可删除，可取消左侧勾选来禁用", "warning")
+            self.ctx.notify("内置规则不可删除", "warning")
             return
         try:
             self.ctx.rule_registry.delete_rule(rule.id)
@@ -598,33 +611,57 @@ class SettingsView(QWidget):
         layout.setContentsMargins(0, 12, 4, 8)
         layout.setSpacing(12)
 
-        # Card 1: 界面与表格偏好
-        pref_card, pref_lay = self._make_card("界面与表格偏好")
+        # Card 1: 界面与表格
+        pref_card, pref_lay = self._make_card("界面与表格")
+        appearance_row = QHBoxLayout()
+        appearance_row.setSpacing(10)
+
+        preset_lbl = QLabel("外观风格：")
+        preset_lbl.setProperty("role", "subtitle")
+        appearance_row.addWidget(preset_lbl)
+        self._combo_ui_preset = _make_option_combo(
+            (("Linear 极简", "linear"), ("Fluent 清透", "fluent")),
+            getattr(self.ctx.config, "ui_preset", "linear"),
+            136,
+            self._on_ui_preset_changed,
+        )
+        appearance_row.addWidget(self._combo_ui_preset)
+
+        appearance_row.addSpacing(8)
+        density_lbl = QLabel("表格行高：")
+        density_lbl.setProperty("role", "subtitle")
+        appearance_row.addWidget(density_lbl)
+        self._combo_table_density = _make_option_combo(
+            (("标准", "comfortable"), ("紧凑", "compact")),
+            getattr(self.ctx.config, "table_density", "comfortable"),
+            104,
+            self._on_table_density_changed,
+        )
+        appearance_row.addWidget(self._combo_table_density)
+        appearance_row.addStretch()
+        pref_lay.addLayout(appearance_row)
+
         pref_row = QHBoxLayout()
         pref_row.setSpacing(12)
 
-        self._chk_show_advanced = QCheckBox("显示进阶字段（版本标签 / 分集 / 匹配规则）")
+        self._chk_show_advanced = QCheckBox("显示进阶字段")
         self._chk_show_advanced.setChecked(bool(self.ctx.config.show_advanced_fields))
-        self._chk_show_advanced.setToolTip(
-            "开启后在筛选器、合并策略与属性面板中显示进阶元数据选项（右键表头随时可单独切换列显示）"
-        )
         self._chk_show_advanced.toggled.connect(self._on_show_advanced_toggled)
         pref_row.addWidget(self._chk_show_advanced)
         pref_row.addStretch()
 
         self._btn_reset_layouts = _compact_btn(
-            "重置所有表格列布局",
+            "重置表格布局",
             self._reset_all_table_layouts,
             icon_size=14,
-            tooltip="将所有视图的列显示、拖拽顺序、列宽与排序状态恢复为默认设置",
         )
         pref_row.addWidget(self._btn_reset_layouts)
         pref_lay.addLayout(pref_row)
         layout.addWidget(pref_card)
 
         # Card 2: 伴随扩展名过滤
-        ext_card, ext_layout = self._make_card("伴随扩展名过滤（批量导入与扫描时自动忽略辅助文件）")
-        self._chk_default_ignore = QCheckBox("默认启用伴随扩展名过滤")
+        ext_card, ext_layout = self._make_card("伴随扩展名过滤")
+        self._chk_default_ignore = QCheckBox("忽略伴随扩展名")
         self._chk_default_ignore.setChecked(self.ctx.config.ignore_companion_files)
         ext_layout.addWidget(self._chk_default_ignore)
 
@@ -636,7 +673,7 @@ class SettingsView(QWidget):
         ext_layout.addWidget(self._ext_editor)
 
         ext_btns = QHBoxLayout()
-        ext_btns.addWidget(_compact_btn("恢复默认列表", self._reset_companion_exts))
+        ext_btns.addWidget(_compact_btn("恢复默认", self._reset_companion_exts))
         ext_btns.addStretch()
         ext_btns.addWidget(_compact_btn("保存过滤设置", self._save_companion_exts, variant="primary"))
         ext_layout.addLayout(ext_btns)
@@ -644,18 +681,18 @@ class SettingsView(QWidget):
 
         # Card 3: 数据库备份与维护
         db_card, db_layout = self._make_card("数据库备份与维护")
-        self._db_path_label = QLabel(f"当前库路径：{self.ctx.db.db_path}")
+        self._db_path_label = QLabel(f"当前库：{self.ctx.db.db_path}")
         self._db_path_label.setProperty("role", "muted")
         self._db_path_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         db_layout.addWidget(self._db_path_label)
 
         policy_row = QHBoxLayout()
         policy_row.setSpacing(10)
-        self._chk_auto_backup = QCheckBox("删除/清空/恢复前自动创建备份 (.bak)")
+        self._chk_auto_backup = QCheckBox("操作前自动备份")
         self._chk_auto_backup.setChecked(self.ctx.config.auto_backup)
         policy_row.addWidget(self._chk_auto_backup)
 
-        keep_lbl = QLabel("最多保留份数：")
+        keep_lbl = QLabel("保留份数：")
         keep_lbl.setProperty("role", "subtitle")
         policy_row.addWidget(keep_lbl)
 
@@ -664,7 +701,7 @@ class SettingsView(QWidget):
         self._spin_backup_keep.setValue(max(1, int(self.ctx.config.backup_keep_count)))
         self._spin_backup_keep.setFixedWidth(72)
         policy_row.addWidget(self._spin_backup_keep)
-        policy_row.addWidget(_compact_btn("保存备份策略", self._save_backup_policy))
+        policy_row.addWidget(_compact_btn("保存策略", self._save_backup_policy))
         policy_row.addStretch()
         db_layout.addLayout(policy_row)
 
@@ -685,7 +722,7 @@ class SettingsView(QWidget):
         self._backup_stack = QStackedWidget()
         self._backup_stack.setMinimumHeight(168)
         self._backup_empty = EmptyStateWidget(
-            "archive", "暂无备份文件", "点击上方「立即备份」，或在删除与清空数据时自动创建", theme=theme, parent=self
+            "archive", "暂无备份", "", theme=theme, parent=self
         )
         if self._backup_empty.layout() is not None:
             self._backup_empty.layout().setContentsMargins(16, 14, 16, 14)
@@ -701,19 +738,29 @@ class SettingsView(QWidget):
         self._refresh_backups()
         return scroll
 
+    def _on_ui_preset_changed(self) -> None:
+        preset = self._combo_ui_preset.currentData()
+        if preset:
+            self.ctx.set_ui_preset(str(preset))
+
+    def _on_table_density_changed(self) -> None:
+        density = self._combo_table_density.currentData()
+        if density:
+            self.ctx.set_table_density(str(density))
+
     def _on_show_advanced_toggled(self, checked: bool) -> None:
         try:
             self.ctx.config.show_advanced_fields = bool(checked)
             self.ctx.config_manager.save()
             self.ctx.settings_changed.emit()
-            self.ctx.notify("已开启进阶字段显示" if checked else "已隐藏进阶字段（保持界面简洁）", "success")
+            self.ctx.notify("已显示进阶字段" if checked else "已隐藏进阶字段", "success")
         except Exception as exc:
             self._show_err("保存偏好失败", "写入配置文件时发生错误：", exc)
 
     def _reset_all_table_layouts(self) -> None:
         try:
             self.ctx.reset_all_table_layouts()
-            self.ctx.notify("已重置所有表格的列显示、顺序与列宽布局", "success")
+            self.ctx.notify("已重置表格布局", "success")
         except Exception as exc:
             self._show_err("重置表格布局失败", "重置表格列布局时发生错误：", exc)
 
@@ -748,14 +795,13 @@ class SettingsView(QWidget):
                 self.ctx.db.backup_keep_count = self.ctx.config.backup_keep_count
             self.ctx.config_manager.save()
             self.ctx.settings_changed.emit()
-            status = "开启" if self.ctx.config.auto_backup else "关闭"
-            self.ctx.notify(f"已保存备份策略（自动备份：{status}，最多保留 {self.ctx.config.backup_keep_count} 份）", "success")
+            self.ctx.notify("已保存备份策略", "success")
         except Exception as exc:
             self._show_err("保存备份策略失败", "写入配置文件时发生错误：", exc)
 
     def _refresh_backups(self) -> None:
         self._backups_dirty = False
-        self._db_path_label.setText(f"当前库路径：{self.ctx.db.db_path}")
+        self._db_path_label.setText(f"当前库：{self.ctx.db.db_path}")
         self._backup_list.clear()
         try:
             backups = self.ctx.db.list_backups()
@@ -817,7 +863,7 @@ class SettingsView(QWidget):
         def _done(bak_str: Optional[str]) -> None:
             self._refresh_backups()
             self.ctx.notify(
-                f"已创建备份：{Path(bak_str).name}" if bak_str else "当前数据库不支持文件备份（例如内存库）",
+                f"已创建备份：{Path(bak_str).name}" if bak_str else "当前数据库不支持文件备份",
                 "success" if bak_str else "warning",
             )
 
@@ -836,7 +882,7 @@ class SettingsView(QWidget):
             return
         if not self._confirm_danger(
             "确认恢复备份",
-            f"确定使用备份「{Path(bak_path).name}」覆盖当前数据库吗？（覆盖前会自动留存当前库备份）",
+            f"确定使用「{Path(bak_path).name}」恢复当前数据库吗？",
             "确认恢复",
         ):
             return
@@ -860,7 +906,7 @@ class SettingsView(QWidget):
         p = Path(bak_path)
         if not self._confirm_danger(
             "确认删除备份文件",
-            f"确定永久删除备份文件「{p.name}」吗？（不会影响当前数据库数据）",
+            f"确定永久删除「{p.name}」吗？",
             "确认删除备份",
         ):
             return
@@ -899,7 +945,7 @@ class SettingsView(QWidget):
             return
         if not self._confirm_danger(
             "确认清空数据库",
-            f"即将清空当前数据库中的全部 {stats.total_records:,} 条记录（清空前将自动生成 .bak 备份）。是否继续？",
+            f"确定清空全部 {stats.total_records:,} 条记录吗？",
             "确认清空",
         ):
             return
@@ -907,8 +953,8 @@ class SettingsView(QWidget):
         def _done(_res) -> None:
             self._refresh_backups()
             self.ctx.data_changed.emit()
-            self.ctx.notify("当前数据库已清空（已自动备份）", "success")
+            self.ctx.notify("数据库已清空", "success")
 
         self._run_db_maintenance_worker(
-            self.ctx.db.clear_all_records, "正在后台清空数据库（含自动备份）...", _done, "清空数据库失败"
+            self.ctx.db.clear_all_records, "正在清空数据库...", _done, "清空数据库失败"
         )
