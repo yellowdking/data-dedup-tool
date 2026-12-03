@@ -655,3 +655,113 @@ def test_csv_large_field_utf32_bom_corrupt_bom_and_header_row(tmp_path: Path):
     tbl_bad = read_csv_table(bad_bom)
     assert tbl_bad.headers == ["col1", "col2"]
     assert tbl_bad.row_count == 1
+
+
+def test_io_utils_surrogates_and_safe_trash_contracts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from src.core.io_utils import is_safe_local_file_for_trash, sanitize_surrogates
+
+    assert sanitize_surrogates("ok\ud800bad\udfff") == "ok\ufffdbad\ufffd"
+    assert sanitize_surrogates("clean") == "clean"
+
+    f = tmp_path / "sample.mp4"
+    f.write_bytes(b"data")
+    assert is_safe_local_file_for_trash(str(f)) is True
+    assert is_safe_local_file_for_trash("") is False
+    assert is_safe_local_file_for_trash(str(tmp_path)) is False
+    assert is_safe_local_file_for_trash(str(tmp_path / "missing.mp4")) is False
+    assert is_safe_local_file_for_trash("relative/path.mp4") is False
+    assert is_safe_local_file_for_trash(r"\\server\share\a.mp4") is False
+    assert is_safe_local_file_for_trash("//server/share/a.mp4") is False
+    assert is_safe_local_file_for_trash("file:///C:/a.mp4") is False
+
+    monkeypatch.setattr(Path, "is_symlink", lambda self: True)
+    assert is_safe_local_file_for_trash(str(f)) is False
+
+
+def test_spoofed_zip_header_deflate_bomb_and_styled_tail_guard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import struct
+    import time
+
+    # 1. Spoofed ZIP central-directory header claiming tiny file_size while stream > limit
+    raw_xlsx = tmp_path / "spoof_base.xlsx"
+    wb = openpyxl.Workbook()
+    wb.active.append(["A", "B"])
+    wb.active.append(["X" * 2500, "Y" * 2500])
+    wb.save(raw_xlsx)
+
+    data = bytearray(raw_xlsx.read_bytes())
+    eocd = data.rfind(b"PK\x05\x06")
+    cd_offset = struct.unpack_from("<I", data, eocd + 16)[0]
+    cd_size = struct.unpack_from("<I", data, eocd + 12)[0]
+    pos = cd_offset
+    while pos < cd_offset + cd_size:
+        if data[pos : pos + 4] == b"PK\x01\x02":
+            fn_len, ex_len, cm_len = struct.unpack_from("<HHH", data, pos + 28)
+            fname = data[pos + 46 : pos + 46 + fn_len]
+            if fname.endswith(b"sheet1.xml"):
+                # Spoof uncompressed size in central directory to 1 byte on sheet1.xml
+                struct.pack_into("<I", data, pos + 24, 1)
+            pos += 46 + fn_len + ex_len + cm_len
+        else:
+            break
+    spoof_xlsx = tmp_path / "spoofed.xlsx"
+    spoof_xlsx.write_bytes(bytes(data))
+
+    monkeypatch.setattr(doc_reader, "MAX_OFFICE_UNCOMPRESSED_BYTES", 512)
+    with pytest.raises(ValueError, match="压缩炸弹|解压后体积"):
+        read_excel_tables(spoof_xlsx)
+
+    # Restore generous limit and verify 50k styled empty rows + XML vertical merge in read_only=True
+    monkeypatch.setattr(doc_reader, "MAX_OFFICE_UNCOMPRESSED_BYTES", 50 * 1024 * 1024)
+    styled_xlsx = tmp_path / "styled_50k.xlsx"
+    wb2 = openpyxl.Workbook()
+    ws = wb2.active
+    ws.title = "大表"
+    ws.append(["分类", "编码"])
+    ws.append(["组A", "ABC-001"])
+    ws.append([None, "ABC-002"])
+    ws.merge_cells("A2:A3")
+    ws["A50000"].number_format = "@"
+    wb2.save(styled_xlsx)
+
+    t0 = time.perf_counter()
+    tables = read_excel_tables(styled_xlsx)
+    elapsed = time.perf_counter() - t0
+    assert elapsed < 2.0
+    assert len(tables) == 1
+    assert tables[0].rows == [["组A", "ABC-001"], ["组A", "ABC-002"]]
+
+
+def test_doc_reader_cancel_check_and_lazy_imports(tmp_path: Path):
+    import subprocess
+    import sys
+
+    xlsx_path = tmp_path / "c.xlsx"
+    wb = openpyxl.Workbook()
+    wb.active.append(["A"])
+    wb.active.append(["1"])
+    wb.save(xlsx_path)
+
+    docx_path = tmp_path / "c.docx"
+    doc = docx.Document()
+    doc.add_paragraph("ABC-001")
+    doc.save(docx_path)
+
+    with pytest.raises(InterruptedError, match="操作已取消"):
+        read_excel_tables(xlsx_path, cancel_check=lambda: True)
+    with pytest.raises(InterruptedError, match="操作已取消"):
+        read_word_tables(docx_path, cancel_check=lambda: True)
+    with pytest.raises(InterruptedError, match="操作已取消"):
+        doc_reader.read_document_tables(xlsx_path, cancel_check=lambda: True)
+    with pytest.raises(InterruptedError, match="操作已取消"):
+        doc_reader.read_document_lines(docx_path, cancel_check=lambda: True)
+
+    code = (
+        "import sys; "
+        "import src.core.doc_reader, src.core.exporter, src.core.table_exporter; "
+        "assert 'openpyxl' not in sys.modules and 'docx' not in sys.modules"
+    )
+    proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stderr
