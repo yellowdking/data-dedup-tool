@@ -19,8 +19,9 @@ from src.core.scanner import scan_document_file
 from src.ui.app_context import AppContext
 from src.ui.compare_ab_models import (
     _COMPARE_FILE_FILTER, _DroppablePlainTextEdit, _stop_worker_safely, fit_table_to_viewport,
+    make_resize_fit_debouncer, restore_splitter_sizes, save_splitter_sizes,
 )
-from src.ui.delegates import apply_slim_scrollbars, enhance_table_view, sync_widget_craft_theme
+from src.ui.delegates import apply_slim_scrollbars, enhance_table_view
 from src.ui.icons import get_icon
 from src.ui.table_copy import TableCopyHelper, format_codes_for_clipboard
 from src.ui.table_header import TableHeaderManager
@@ -58,17 +59,9 @@ class _ModeTabsCompat(QObject):
 
     currentChanged = Signal(int)
 
-    def __init__(
-        self,
-        stack: QStackedWidget,
-        button_group: QButtonGroup,
-        labels: list[str],
-        parent: Optional[QObject] = None,
-    ) -> None:
+    def __init__(self, stack: QStackedWidget, button_group: QButtonGroup, labels: list[str], parent: Optional[QObject] = None) -> None:
         super().__init__(parent)
-        self._stack = stack
-        self._group = button_group
-        self._labels = list(labels)
+        self._stack, self._group, self._labels = stack, button_group, list(labels)
         self._stack.currentChanged.connect(self._on_stack_changed)
 
     def _on_stack_changed(self, idx: int) -> None:
@@ -124,14 +117,19 @@ class CompareView(CompareABMixin, QWidget):
         self._init_ab_state(theme)
         self._export_worker: Optional[WorkerThread] = None
 
+        self._resize_fit_timer = make_resize_fit_debouncer(self, self._fit_active_table_to_viewport)
         self._setup_ui()
         self._refresh_compare_icons(theme)
-        if hasattr(self.ctx, "db_about_to_switch"):
-            self.ctx.db_about_to_switch.connect(self.cancel_active_workers)
-        self.ctx.db_switched.connect(self._on_db_switched)
-        self.ctx.data_changed.connect(self._on_data_changed)
-        self.ctx.settings_changed.connect(self._sync_settings)
-        self.ctx.theme_changed.connect(self.apply_theme)
+        for sig_name, slot in (
+            ("db_about_to_switch", self.cancel_active_workers),
+            ("db_renamed", self._on_ab_db_renamed),
+            ("db_switched", self._on_db_switched),
+            ("data_changed", self._on_data_changed),
+            ("settings_changed", self._sync_settings),
+            ("theme_changed", self.apply_theme),
+        ):
+            if hasattr(self.ctx, sig_name):
+                getattr(self.ctx, sig_name).connect(slot)
 
     def _setup_ui(self) -> None:
         root = QVBoxLayout(self)
@@ -160,12 +158,7 @@ class CompareView(CompareABMixin, QWidget):
             seg_layout.addWidget(btn)
         self._header.add_meta_widget(seg_frame)
 
-        self._btn_columns = _make_btn(
-            variant="ghost",
-            icon_only=True,
-            tooltip="自定义显示列",
-            slot=self._open_active_column_menu,
-        )
+        self._btn_columns = _make_btn(variant="ghost", icon_only=True, tooltip="自定义显示列", slot=self._open_active_column_menu)
         self._header.add_action_widget(self._btn_columns)
         root.addWidget(self._header)
 
@@ -176,8 +169,7 @@ class CompareView(CompareABMixin, QWidget):
         self._mode_tabs = _ModeTabsCompat(self._mode_stack, self._mode_group, labels, parent=self)
         for sig in (
             self._mode_stack.currentChanged, self._db_result_tabs.currentChanged,
-            self._db_result_stack.currentChanged, self._ab_result_tabs.currentChanged,
-            self._ab_result_stack.currentChanged,
+            self._db_result_stack.currentChanged, self._ab_result_tabs.currentChanged, self._ab_result_stack.currentChanged,
         ):
             sig.connect(lambda _i: self._schedule_column_fit())
         self.ctx.table_layouts_reset.connect(self._schedule_column_fit)
@@ -197,6 +189,8 @@ class CompareView(CompareABMixin, QWidget):
         self._set_ab_busy(False)
 
     def shutdown(self) -> None:
+        self._resize_fit_timer.stop()
+        save_splitter_sizes(getattr(self, "_mode_a_splitter", None), self.ctx, "compare_a_main", persist=True)
         self.cancel_active_workers()
         _stop_worker_safely(self._export_worker)
         self._export_worker = None
@@ -220,7 +214,7 @@ class CompareView(CompareABMixin, QWidget):
 
     def resizeEvent(self, event: Any) -> None:
         super().resizeEvent(event)
-        self._fit_active_table_to_viewport()
+        self._resize_fit_timer.start()
 
     def _active_result_table(self) -> Optional[QTableView]:
         if self._mode_tabs.currentIndex() == 1:
@@ -244,10 +238,8 @@ class CompareView(CompareABMixin, QWidget):
     def _refresh_compare_icons(self, theme: str) -> None:
         p = get_palette(theme)
         for btn, name, sz, color in (
-            (self._btn_columns, "columns", 15, p["icon_default"]),
-            (self._btn_load_txt, "folder-open", 14, p["icon_default"]),
-            (self._btn_run_db, "play", 14, p["cta_text"]),
-            (self._btn_export_db_cmp, "download", 14, p["icon_default"]),
+            (self._btn_columns, "columns", 15, p["icon_default"]), (self._btn_load_txt, "folder-open", 14, p["icon_default"]),
+            (self._btn_run_db, "play", 14, p["cta_text"]), (self._btn_export_db_cmp, "download", 14, p["icon_default"]),
             (self._btn_import_new, "plus", 14, p["icon_default"]),
         ):
             btn.setIcon(get_icon(name, sz, color, theme=theme))
@@ -260,7 +252,6 @@ class CompareView(CompareABMixin, QWidget):
         self._db_empty_state.apply_theme(theme)
         self._apply_ab_theme(theme)
         self._refresh_compare_icons(theme)
-        sync_widget_craft_theme(self, theme)
 
     def focus_search(self) -> None:
         """Handle Ctrl+F shortcut: focus Mode B checklist search or Mode A input."""
@@ -306,9 +297,8 @@ class CompareView(CompareABMixin, QWidget):
         for idx, lbl in enumerate(("已存在 (0)", "新数据 (0)", "未识别 (0)")):
             self._db_result_tabs.setTabText(idx, lbl)
         self._db_result_stack.setCurrentIndex(0)
-        self._btn_import_new.setEnabled(False)
-        self._btn_copy_new.setEnabled(False)
-        self._btn_export_db_cmp.setEnabled(False)
+        for b in (self._btn_import_new, self._btn_copy_new, self._btn_export_db_cmp):
+            b.setEnabled(False)
         self._db_summary.setText("数据库已切换，请重新对比")
         self._on_ab_db_switched(db_path)
 
@@ -365,6 +355,7 @@ class CompareView(CompareABMixin, QWidget):
 
         self._db_input = _DroppablePlainTextEdit()
         self._db_input.file_dropped.connect(self._load_specific_file_to_db_input)
+        self._db_input.submit_requested.connect(self.run_db_compare)
         self._db_input.textChanged.connect(self._on_db_input_edited)
         self._db_input.setPlaceholderText("粘贴清单或拖入文件...")
         self._db_input.setMinimumHeight(88)
@@ -402,10 +393,7 @@ class CompareView(CompareABMixin, QWidget):
         action_row.addWidget(self._btn_cancel_db)
 
         self._btn_copy_new = self._copy_helpers[self._tbl_db_new].create_copy_split_button(
-            parent=bottom_widget,
-            primary_variant=False,
-            all_label="复制新数据编码",
-            selected_label="复制选中编码",
+            parent=bottom_widget, primary_variant=False, all_label="复制新数据编码", selected_label="复制选中编码",
         )
         self._btn_copy_new.setEnabled(False)
         action_row.addWidget(self._btn_copy_new)
@@ -413,14 +401,8 @@ class CompareView(CompareABMixin, QWidget):
         self._btn_export_db_cmp = _make_btn("导出")
         self._btn_export_db_cmp.setEnabled(False)
         export_menu = QMenu(self._btn_export_db_cmp)
-        for lbl_txt, fmt in (
-            ("Excel 报告", "xlsx"),
-            ("CSV 明细", "csv"),
-            ("新数据编码 TXT", "txt"),
-        ):
-            export_menu.addAction(lbl_txt).triggered.connect(
-                lambda _=False, f=fmt: self._export_compare(self._db_compare_result, f)
-            )
+        for lbl_txt, fmt in (("Excel 报告", "xlsx"), ("CSV 明细", "csv"), ("新数据编码 TXT", "txt")):
+            export_menu.addAction(lbl_txt).triggered.connect(lambda _=False, f=fmt: self._export_compare(self._db_compare_result, f))
         self._btn_export_db_cmp.setMenu(export_menu)
         action_row.addWidget(self._btn_export_db_cmp)
 
@@ -430,19 +412,16 @@ class CompareView(CompareABMixin, QWidget):
         bottom_layout.addLayout(action_row)
 
         self._db_result_stack = QStackedWidget()
-        self._db_empty_state = EmptyStateWidget(
-            icon_name="git-compare",
-            title="查当前总库",
-            subtitle="",
-            theme=theme,
-        )
+        self._db_empty_state = EmptyStateWidget(icon_name="git-compare", title="查当前总库", subtitle="", theme=theme)
         self._db_result_stack.addWidget(self._db_empty_state)
         self._db_result_stack.addWidget(self._db_result_tabs)
         self._db_result_stack.setCurrentIndex(0)
         bottom_layout.addWidget(self._db_result_stack, 1)
 
         splitter.addWidget(bottom_widget)
-        splitter.setSizes([150, 480])
+        self._mode_a_splitter = splitter
+        restore_splitter_sizes(splitter, self.ctx, "compare_a_main", (150, 480))
+        splitter.splitterMoved.connect(lambda _p, _i: save_splitter_sizes(self._mode_a_splitter, self.ctx, "compare_a_main", from_move=True))
         layout.addWidget(splitter, 1)
         return widget
 
@@ -598,7 +577,7 @@ class CompareView(CompareABMixin, QWidget):
         if has_new:
             self._db_result_tabs.setCurrentIndex(1)
         self._schedule_column_fit()
-        self.ctx.notify("查重完成" if False else "对比完成", "success")
+        self.ctx.notify("对比完成", "success")
 
     def run_db_compare(self, source_name: str = "快速粘贴") -> None:
         if self._is_worker_running(self._db_worker) or self._is_worker_running(self._import_worker):
@@ -796,7 +775,8 @@ class CompareView(CompareABMixin, QWidget):
     def _pick_export_path(self, title: str, default_name: str, file_filter: str, explicit_path: Optional[str]) -> tuple[str, str]:
         if explicit_path:
             return explicit_path, ""
-        save_path, sel_filter = QFileDialog.getSaveFileName(self, title, str(Path(self.ctx.config.default_export_dir or Path.home()) / default_name), file_filter)
+        base_dir = Path(self.ctx.config.default_export_dir or Path.home()) / default_name
+        save_path, sel_filter = QFileDialog.getSaveFileName(self, title, str(base_dir), file_filter)
         if save_path:
             try:
                 self.ctx.config.default_export_dir = str(Path(save_path).parent)
@@ -838,18 +818,16 @@ class CompareView(CompareABMixin, QWidget):
         self._start_export_worker(_task)
 
     def _disable_export_buttons(self) -> None:
-        self._btn_export_db_cmp.setEnabled(False)
-        self._btn_export_ab.setEnabled(False)
-        self._btn_export_missing.setEnabled(False)
-        self._act_export_missing_csv.setEnabled(False)
+        for b in (self._btn_export_db_cmp, self._btn_export_ab, self._btn_export_missing, self._act_export_missing_csv):
+            b.setEnabled(False)
 
     def _start_export_worker(self, task_fn: Any) -> None:
-        worker = WorkerThread(task_fn, parent=self)
-        self._export_worker = worker
-        worker.succeeded.connect(self._on_export_succeeded)
-        worker.failed.connect(self._on_export_failed)
-        worker.finished.connect(lambda w=worker: self._on_export_finished(w))
-        worker.start()
+        w = WorkerThread(task_fn, parent=self)
+        self._export_worker = w
+        w.succeeded.connect(self._on_export_succeeded)
+        w.failed.connect(self._on_export_failed)
+        w.finished.connect(lambda wk=w: self._on_export_finished(wk))
+        w.start()
 
     def _on_export_succeeded(self, save_path: str) -> None:
         self._restore_export_buttons()
