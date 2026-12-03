@@ -697,12 +697,12 @@ class SettingsView(QWidget):
     def _on_ui_preset_changed(self) -> None:
         preset = self._combo_ui_preset.currentData()
         if preset:
-            self.ctx.set_ui_preset(str(preset))
+            self.ctx.set_ui_preset(str(preset), defer_save=True)
 
     def _on_table_density_changed(self) -> None:
         density = self._combo_table_density.currentData()
         if density:
-            self.ctx.set_table_density(str(density))
+            self.ctx.set_table_density(str(density), defer_save=True)
 
     def _on_show_advanced_toggled(self, checked: bool) -> None:
         try:
