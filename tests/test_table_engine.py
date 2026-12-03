@@ -968,3 +968,17 @@ class TestTableExporter:
                 export_table_word(tbl, locked_docx)
             with pytest.raises(ExportError, match="占用|关闭后重试"):
                 export_table_csv(tbl, locked_csv)
+
+    def test_v21_cancel_check_interrupts_dedup_merge_and_import(self) -> None:
+        from src.core.table_dedup import deduplicate_tables
+
+        tables = _make_smart_tables()
+        with pytest.raises(InterruptedError, match="操作已取消"):
+            deduplicate_tables(tables, TableDedupConfig(mode="smart_code"), cancel_check=lambda: True)
+        with pytest.raises(InterruptedError, match="操作已取消"):
+            merge_tables(tables, TableMergeConfig(mode="union_dedup"), cancel_check=lambda: True)
+        with pytest.raises(InterruptedError, match="操作已取消"):
+            merge_tables(tables, TableMergeConfig(mode="join", join_type="left"), cancel_check=lambda: True)
+        with DatabaseRepository(":memory:") as db:
+            with pytest.raises(InterruptedError, match="操作已取消"):
+                import_table_to_database(tables[0], db, cancel_check=lambda: True)
