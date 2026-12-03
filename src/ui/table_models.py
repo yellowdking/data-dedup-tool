@@ -10,6 +10,7 @@ Exports:
 
 from __future__ import annotations
 
+import re
 from typing import Any, Callable, Optional
 
 from PySide6.QtCore import QAbstractTableModel, QModelIndex, Qt, Signal
@@ -62,6 +63,9 @@ def _make_mono_font(point_size: float = 9.5, *, bold: bool = True) -> QFont:
         return font
 
 
+_RE_MANUAL_CODE_SPLIT = re.compile(r"^([A-Z]{1,10}|\d{1,4}[A-Z]{1,10})[-_ ]?(\d{2,})$")
+
+
 def _split_manual_code(code: str) -> tuple[str, str]:
     """Split a manually entered canonical code into (prefix, number).
 
@@ -73,7 +77,45 @@ def _split_manual_code(code: str) -> tuple[str, str]:
         left, right = left.strip(), right.strip()
         if left and right:
             return left, right
+    m = _RE_MANUAL_CODE_SPLIT.match(code.strip().upper())
+    if m:
+        return m.group(1), m.group(2)
     return "", code
+
+
+def _normalize_manual_entry(raw_val: Any) -> tuple[str, str, str]:
+    """Normalize inline manual code input via core ``normalize_manual_code`` with regex fallback."""
+    cleaned = re.sub(r"[\r\n]+", "", str(raw_val or "")).strip()
+    if not cleaned:
+        return "", "", ""
+    up = cleaned.upper()
+    if up.count("-") >= 2 and " " not in up and "\t" not in up:
+        prefix, number = _split_manual_code(up)
+        if prefix and number:
+            return up, prefix, number
+    try:
+        from src.core import parser as _parser_mod
+
+        fn = getattr(_parser_mod, "normalize_manual_code", None)
+        if callable(fn):
+            code, prefix, number = fn(cleaned)
+            code = re.sub(r"[\r\n]+", "", str(code or "")).strip().upper()
+            prefix = re.sub(r"[\r\n]+", "", str(prefix or "")).strip().upper()
+            number = re.sub(r"[\r\n]+", "", str(number or "")).strip()
+            if code:
+                return code, prefix, number
+            return "", "", ""
+    except Exception:
+        pass
+
+    if "-" in up:
+        prefix, number = _split_manual_code(up)
+        return up, prefix, number
+    m = _RE_MANUAL_CODE_SPLIT.match(up)
+    if m:
+        prefix, number = m.group(1), m.group(2)
+        return f"{prefix}-{number}", prefix, number
+    return up, "", up
 
 
 def _sort_with_persistent_indexes(
@@ -339,7 +381,7 @@ class PreviewTableModel(_ThemedTableModelMixin, QAbstractTableModel):
             ]
         if mode == "unrecognized":
             return [
-                ColumnSpec("code", "手动修正编码 (双击输入)", default_width=175, default_visible=True, min_width=120, lock_visible=True),
+                ColumnSpec("code", "手动修正编码", default_width=175, default_visible=True, min_width=120, lock_visible=True),
                 ColumnSpec("file_name", "原始文本 / 文件名", default_width=290, default_visible=True, min_width=140, stretch_weight=1.0),
                 ColumnSpec("parent_dir", "上级目录", default_width=160, default_visible=False, min_width=90, category="advanced"),
                 ColumnSpec("source", "来源", default_width=150, default_visible=True, min_width=90),
@@ -422,14 +464,14 @@ class PreviewTableModel(_ThemedTableModelMixin, QAbstractTableModel):
             and 0 <= index.row() < len(self._rows)
         ):
             row = index.row()
-            new_code = str(value or "").strip().upper()
+            new_code, prefix, number = _normalize_manual_entry(value)
             item: ParseResult = self._rows[row]
             item.canonical_code = new_code
             item.recognized = bool(new_code)
             if new_code:
                 item.matched_rule = "手动修正"
                 item.confidence = 1.0
-                item.prefix, item.number = _split_manual_code(new_code)
+                item.prefix, item.number = prefix, number
             else:
                 item.matched_rule = ""
                 item.confidence = 0.0
@@ -492,12 +534,12 @@ class PreviewTableModel(_ThemedTableModelMixin, QAbstractTableModel):
                 code_txt = (
                     item.canonical_code
                     if item.canonical_code
-                    else ("" if role == Qt.ItemDataRole.EditRole else "（双击填写编码）")
+                    else ("" if role == Qt.ItemDataRole.EditRole else "未识别")
                 )
                 note_txt = (
-                    "已手动修正，可随本批入库"
+                    "已修正"
                     if item.canonical_code
-                    else (item.note or "未匹配内置或自定义规则")
+                    else (item.note or "未匹配规则")
                 )
                 vals = (code_txt, item.file_name or item.raw_text, item.parent_dir or "-", item.source_name or item.source_type, note_txt)
                 return vals[col] if 0 <= col < len(vals) else None
@@ -512,7 +554,7 @@ class PreviewTableModel(_ThemedTableModelMixin, QAbstractTableModel):
         if role == ROLE_COPY_TEXT:
             return item.canonical_code if col == 0 and item.canonical_code else None
         if role == Qt.ItemDataRole.DisplayRole:
-            suffix = " (目录回退)" if item.from_parent else ""
+            suffix = " · 目录回退" if item.from_parent else ""
             rule_txt = f"{item.matched_rule}{suffix}" if item.matched_rule else "-"
             vals = (
                 item.canonical_code,
