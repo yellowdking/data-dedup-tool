@@ -1,16 +1,10 @@
-"""Multi-Table Studio view (多表工作台) for 数据查重程序 v2.0.0.
-
-Provides unified multi-format table management (Excel/Word/CSV/TXT/Database),
-interactive multi-sheet / Word-table / header-row import picking, column profiling
-and renaming, virtualized preview & search, cross-table/intra-table deduplication,
-union/dedup/coalesce/join merging, qBittorrent-style customizable table headers,
-and fully asynchronous background exports.
-"""
+"""Multi-Table Studio view (多表工作台) for 数据查重程序."""
 
 from __future__ import annotations
 
 import inspect
 from pathlib import Path
+import threading
 from typing import Any, Callable, Optional
 
 from PySide6.QtCore import QSize, Qt, QTimer
@@ -50,9 +44,9 @@ from src.ui.tables_source_panel import TablesSourcePanelMixin
 from src.ui.tables_widgets import (
     TablesPreviewAndExportMixin,
     _BadgeIconCache,
-    _CompactMetricCard,
     _CompactTableDropZone,
     _InlineMetricBar,
+    _call_with_cancel,
     _format_row_summary,
     _set_leading_search_icon,
 )
@@ -63,7 +57,6 @@ __all__ = [
     "TablesView",
     "_BadgeIconCache",
     "_ColumnManagerDialog",
-    "_CompactMetricCard",
     "_CompactTableDropZone",
     "_ImportOptionsDialog",
     "_InlineMetricBar",
@@ -171,19 +164,12 @@ class TablesView(
         self.ctx.settings_changed.connect(self._on_settings_changed)
         self.ctx.data_changed.connect(self._on_db_mutated)
         self.ctx.db_switched.connect(self._on_db_mutated)
+        if hasattr(self.ctx, "db_about_to_switch"):
+            self.ctx.db_about_to_switch.connect(self.cancel_active_workers)
         self._sync_controls_state()
 
-    # ------------------------------------------------------------------
-    # Lifecycle, Worker Management & Shell Hooks
-    # ------------------------------------------------------------------
-
     def _make_worker(self, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> WorkerThread:
-        sig_params = inspect.signature(WorkerThread.__init__).parameters
-        if "auto_delete" in sig_params:
-            return WorkerThread(fn, *args, parent=self, auto_delete=True, **kwargs)
-        worker = WorkerThread(fn, *args, parent=self, **kwargs)
-        worker.finished.connect(worker.deleteLater)
-        return worker
+        return WorkerThread(fn, *args, parent=self, auto_delete=True, **kwargs)
 
     def _is_worker_running(self, worker: Optional[WorkerThread]) -> bool:
         if worker is None:
@@ -203,22 +189,31 @@ class TablesView(
         setattr(self, attr_name, None)
         if worker is None:
             return
+        ev = getattr(worker, "_cancel_event", None)
+        if isinstance(ev, threading.Event):
+            ev.set()
         try:
-            if hasattr(worker, "safe_stop"):
-                worker.safe_stop(timeout_ms=timeout_ms)
-                return
-            worker.cancel()
-            for sig_name in ("progress", "succeeded", "failed", "cancelled", "finished"):
-                sig = getattr(worker, sig_name, None)
-                if sig is not None:
-                    try:
-                        sig.disconnect()
-                    except (RuntimeError, TypeError):
-                        pass
-            if worker.isRunning():
-                worker.wait(timeout_ms)
+            worker.safe_stop(timeout_ms=timeout_ms)
         except RuntimeError:
             pass
+
+    def cancel_active_workers(self) -> None:
+        """Cancel all running background workers cleanly."""
+        for attr in (
+            "_inspect_worker", "_load_worker", "_db_load_worker",
+            "_dedup_worker", "_merge_worker", "_export_worker", "_db_import_worker",
+        ):
+            self._safe_stop_worker(attr, timeout_ms=2000)
+        for pb, btn in (
+            (self._left_progress, self._btn_cancel_left),
+            (self._dedup_progress, self._btn_cancel_dedup),
+            (self._merge_progress, self._btn_cancel_merge),
+        ):
+            pb.setVisible(False)
+            btn.setVisible(False)
+        self._merge_prog_widget.setVisible(False)
+        self._db_import_progress.setVisible(False)
+        self._sync_controls_state()
 
     def shutdown(self) -> None:
         """Flush header layouts and cleanly cancel/join all background workers."""
@@ -244,13 +239,8 @@ class TablesView(
                 pass
 
         for attr in (
-            "_inspect_worker",
-            "_load_worker",
-            "_db_load_worker",
-            "_dedup_worker",
-            "_merge_worker",
-            "_export_worker",
-            "_db_import_worker",
+            "_inspect_worker", "_load_worker", "_db_load_worker",
+            "_dedup_worker", "_merge_worker", "_export_worker", "_db_import_worker",
         ):
             self._safe_stop_worker(attr, timeout_ms=3000)
 
@@ -274,7 +264,7 @@ class TablesView(
 
     def _start_export_worker(
         self,
-        task_fn: Callable[[], Any],
+        task_fn: Callable[..., Any],
         *,
         success_msg: str,
         error_title: str = "导出失败",
@@ -285,9 +275,13 @@ class TablesView(
 
         self._export_gen += 1
         gen = self._export_gen
+        cancel_ev = threading.Event()
         self.ctx.notify("正在后台生成导出文件...", "info")
 
-        worker = self._make_worker(task_fn)
+        n_params = len(inspect.signature(task_fn).parameters)
+        runner = (lambda: task_fn(cancel_ev.is_set)) if n_params >= 1 else task_fn
+        worker = self._make_worker(runner)
+        worker._cancel_event = cancel_ev  # type: ignore[attr-defined]
         self._export_worker = worker
         worker.succeeded.connect(
             lambda _res, g=gen, msg=success_msg: self._on_export_finished(g, msg)
@@ -296,8 +290,8 @@ class TablesView(
             lambda detail, g=gen, title=error_title: self._on_export_failed(g, title, detail)
         )
         worker.finished.connect(lambda w=worker: self._clear_worker_ref("_export_worker", w))
-        self._sync_controls_state()
         worker.start()
+        self._sync_controls_state()
 
     def _on_export_finished(self, gen: int, success_msg: str) -> None:
         if gen != self._export_gen:
@@ -309,6 +303,8 @@ class TablesView(
         if gen != self._export_gen:
             return
         self._sync_controls_state()
+        if "InterruptedError" in detail or detail.strip().startswith("操作已取消"):
+            return
         ScrollableDetailDialog(error_title, "导出文件时遇到错误：", detail, parent=self).exec()
 
     # ------------------------------------------------------------------
@@ -326,10 +322,16 @@ class TablesView(
         self._clear_dedup_fixed_models()
         self._clear_merge_dropped_model()
 
-    def _invalidate_stale_results(self, affected_table_ids: Optional[set[str]] = None) -> None:
+    def _invalidate_stale_results(
+        self,
+        affected_table_ids: Optional[set[str]] = None,
+        *,
+        dedup: bool = True,
+        merge: bool = True,
+    ) -> None:
         """Invalidate dedup/merge reports whose input table snapshot is no longer valid."""
         invalidate_dedup = False
-        if self._last_dedup_report is not None:
+        if dedup and self._last_dedup_report is not None:
             if affected_table_ids is None or self._last_dedup_snapshot is None:
                 invalidate_dedup = True
             else:
@@ -344,7 +346,7 @@ class TablesView(
             self._reset_dedup_ui()
 
         invalidate_merge = False
-        if self._last_merge_result is not None:
+        if merge and self._last_merge_result is not None:
             if affected_table_ids is None or self._last_merge_snapshot is None:
                 invalidate_merge = True
             else:
@@ -552,8 +554,8 @@ class TablesView(
         valid_paths = [str(p) for p in paths if Path(p).is_file()]
         if not valid_paths:
             return
-        if self._is_worker_running(self._inspect_worker) or self._is_worker_running(self._load_worker):
-            self.ctx.notify("正在加载表格文件，请稍候...", "warning")
+        if self._any_left_worker_running():
+            self.ctx.notify("正在加载数据，请稍候...", "warning")
             return
 
         if import_options is not None or not interactive:
@@ -571,21 +573,27 @@ class TablesView(
 
         self._inspect_gen += 1
         gen = self._inspect_gen
+        cancel_ev = threading.Event()
         self._left_progress.setVisible(True)
         self._left_progress.setRange(0, 0)
         self._btn_cancel_left.setVisible(True)
 
-        def _inspect_task() -> tuple[list[dict[str, Any]], list[str]]:
+        def _inspect_task() -> tuple[list[dict[str, Any]], list[tuple[str, str]]]:
             specs: list[dict[str, Any]] = []
-            errors: list[str] = []
+            errors: list[tuple[str, str]] = []
             for p_str in inspect_candidates:
+                if cancel_ev.is_set():
+                    raise InterruptedError("操作已取消")
                 try:
-                    specs.append(_inspect_file_for_import(p_str))
+                    specs.append(_inspect_file_for_import(p_str, cancel_check=cancel_ev.is_set))
+                except InterruptedError:
+                    raise
                 except Exception as exc:
-                    errors.append(f"{Path(p_str).name}：{exc}")
+                    errors.append((p_str, f"{Path(p_str).name}：{exc}"))
             return specs, errors
 
         worker = self._make_worker(_inspect_task)
+        worker._cancel_event = cancel_ev  # type: ignore[attr-defined]
         self._inspect_worker = worker
         worker.succeeded.connect(
             lambda payload, g=gen, all_p=valid_paths, forced=force_options_dialog: self._on_inspect_finished(
@@ -596,15 +604,15 @@ class TablesView(
         if hasattr(worker, "cancelled"):
             worker.cancelled.connect(lambda g=gen: self._on_left_cancelled(g, is_inspect=True))
         worker.finished.connect(lambda w=worker: self._clear_worker_ref("_inspect_worker", w))
-        self._sync_controls_state()
         worker.start()
+        self._sync_controls_state()
 
     def _on_inspect_finished(
         self,
         gen: int,
         all_paths: list[str],
         force_options_dialog: bool,
-        payload: tuple[list[dict[str, Any]], list[str]],
+        payload: tuple[list[dict[str, Any]], list[tuple[str, str]]],
     ) -> None:
         if gen != self._inspect_gen:
             return
@@ -617,12 +625,12 @@ class TablesView(
             ScrollableDetailDialog(
                 "部分文件检查失败",
                 f"共有 {len(inspect_errors)} 个文件无法读取结构：",
-                "\n".join(inspect_errors),
+                "\n".join(msg for _, msg in inspect_errors),
                 parent=self,
             ).exec()
 
-        failed_names = {e.split("：", 1)[0] for e in inspect_errors}
-        remaining_paths = [p for p in all_paths if Path(p).name not in failed_names]
+        failed_paths = {p for p, _ in inspect_errors}
+        remaining_paths = [p for p in all_paths if p not in failed_paths]
         if not remaining_paths:
             return
 
@@ -671,6 +679,7 @@ class TablesView(
     ) -> None:
         self._load_gen += 1
         gen = self._load_gen
+        cancel_ev = threading.Event()
         self._left_progress.setVisible(True)
         self._left_progress.setRange(0, 0)
         self._btn_cancel_left.setVisible(True)
@@ -680,31 +689,38 @@ class TablesView(
             loaded: list[DataTable] = []
             errors: list[str] = []
             for p_str in paths:
+                if cancel_ev.is_set():
+                    raise InterruptedError("操作已取消")
                 try:
                     opts = options_by_path.get(p_str, {})
-                    sub_tables = _call_load_tables_from_file(p_str, opts, parser_engine)
+                    sub_tables = _call_load_tables_from_file(
+                        p_str, opts, parser_engine, cancel_check=cancel_ev.is_set
+                    )
                     if not sub_tables:
                         errors.append(f"{Path(p_str).name}：未检测到有效数据表或非空内容")
                     else:
                         loaded.extend(sub_tables)
+                except InterruptedError:
+                    raise
                 except Exception as exc:
                     errors.append(f"{Path(p_str).name}：{exc}")
             return loaded, errors
 
         worker = self._make_worker(_task)
+        worker._cancel_event = cancel_ev  # type: ignore[attr-defined]
         self._load_worker = worker
         worker.succeeded.connect(lambda payload, g=gen: self._on_files_loaded(g, payload))
         worker.failed.connect(lambda detail, g=gen: self._on_load_failed(g, detail))
         if hasattr(worker, "cancelled"):
             worker.cancelled.connect(lambda g=gen: self._on_left_cancelled(g))
         worker.finished.connect(lambda w=worker: self._clear_worker_ref("_load_worker", w))
-        self._sync_controls_state()
         worker.start()
+        self._sync_controls_state()
 
     def load_database_table(self) -> None:
         """Load current SQLite Data Library into the workspace asynchronously via WorkerThread."""
-        if self._is_worker_running(self._db_load_worker):
-            self.ctx.notify("正在载入数据总库，请稍候...", "warning")
+        if self._any_left_worker_running():
+            self.ctx.notify("正在加载数据，请稍候...", "warning")
             return
 
         db_repo = self.ctx.db
@@ -713,19 +729,25 @@ class TablesView(
 
         self._db_load_gen += 1
         gen = self._db_load_gen
+        cancel_ev = threading.Event()
         self._left_progress.setVisible(True)
         self._left_progress.setRange(0, 0)
         self._btn_cancel_left.setVisible(True)
 
-        worker = self._make_worker(lambda: read_database_as_table(db_repo, name=tbl_name))
+        worker = self._make_worker(
+            lambda: _call_with_cancel(
+                read_database_as_table, db_repo, name=tbl_name, cancel_check=cancel_ev.is_set
+            )
+        )
+        worker._cancel_event = cancel_ev  # type: ignore[attr-defined]
         self._db_load_worker = worker
         worker.succeeded.connect(lambda tbl, g=gen: self._on_db_table_loaded(g, tbl))
         worker.failed.connect(lambda detail, g=gen: self._on_db_load_failed(g, detail))
         if hasattr(worker, "cancelled"):
             worker.cancelled.connect(lambda g=gen: self._on_left_cancelled(g, is_db=True))
         worker.finished.connect(lambda w=worker: self._clear_worker_ref("_db_load_worker", w))
-        self._sync_controls_state()
         worker.start()
+        self._sync_controls_state()
 
     def _on_db_table_loaded(self, gen: int, tbl: DataTable) -> None:
         if gen != self._db_load_gen:
@@ -748,6 +770,8 @@ class TablesView(
         self._left_progress.setVisible(False)
         self._btn_cancel_left.setVisible(False)
         self._sync_controls_state()
+        if "InterruptedError" in detail or detail.strip().startswith("操作已取消"):
+            return
         ScrollableDetailDialog("载入数据总库失败", "后台读取数据总库时发生错误：", detail, parent=self).exec()
 
     def _on_db_mutated(self, *_args: Any) -> None:
@@ -875,6 +899,20 @@ class TablesView(
         # Header & Left-panel actions
         self._btn_add_files.setEnabled(not left_busy)
         self._btn_load_db.setEnabled(not left_busy)
+        self._drop_zone.setEnabled(not left_busy)
+        self._drop_zone.setAcceptDrops(not left_busy)
+        self._empty_preview_canvas.setAcceptDrops(not left_busy)
+        self._table_list.setAcceptDrops(not left_busy)
+        self._table_list.blockSignals(True)
+        for idx in range(self._table_list.count()):
+            it = self._table_list.item(idx)
+            if it is not None:
+                flags = it.flags()
+                if mut_locked:
+                    it.setFlags(flags & ~Qt.ItemFlag.ItemIsUserCheckable)
+                else:
+                    it.setFlags(flags | Qt.ItemFlag.ItemIsUserCheckable)
+        self._table_list.blockSignals(False)
         self._btn_sel_all.setEnabled(has_tables and not mut_locked)
         self._btn_move_up.setEnabled(len(self._tables) > 1 and not mut_locked)
         self._btn_move_down.setEnabled(len(self._tables) > 1 and not mut_locked)
