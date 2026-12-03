@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 from typing import Optional
 
-from PySide6.QtCore import QObject, Signal
+from PySide6.QtCore import QCoreApplication, QObject, QTimer, Signal
 
 from src.core.config import ConfigManager, normalize_extension
 from src.core.database import DatabaseRepository
@@ -38,6 +38,8 @@ class AppContext(QObject):
         self.config_manager = config_manager or ConfigManager()
         cfg = self.config_manager.config
         self._closed = False
+        self._pending_config_save = False
+        self._appearance_save_timer: Optional[QTimer] = None
 
         # Ensure current DB is recorded in recent list
         db_path = Path(cfg.current_db_path)
@@ -166,32 +168,59 @@ class AppContext(QObject):
         self.rule_registry.save_custom_rules(self.config.custom_rules_path)
         self.rules_changed.emit()
 
-    def set_theme(self, theme: str) -> None:
+    _APPEARANCE_SAVE_DEBOUNCE_MS = 300
+
+    def _schedule_or_save_config(self, *, defer_save: bool) -> None:
+        if defer_save and QCoreApplication.instance() is not None and not self._closed:
+            self._pending_config_save = True
+            if self._appearance_save_timer is None:
+                timer = QTimer(self)
+                timer.setSingleShot(True)
+                timer.setInterval(self._APPEARANCE_SAVE_DEBOUNCE_MS)
+                timer.timeout.connect(self.flush_deferred_config_save)
+                self._appearance_save_timer = timer
+            self._appearance_save_timer.start(self._APPEARANCE_SAVE_DEBOUNCE_MS)
+            return
+        if self._appearance_save_timer is not None and self._appearance_save_timer.isActive():
+            self._appearance_save_timer.stop()
+        self._pending_config_save = False
+        self.config_manager.save()
+
+    def flush_deferred_config_save(self) -> None:
+        """Persist any pending debounced appearance config write immediately."""
+        if self._appearance_save_timer is not None and self._appearance_save_timer.isActive():
+            self._appearance_save_timer.stop()
+        if not self._pending_config_save:
+            return
+        self._pending_config_save = False
+        self.config_manager.save()
+
+    def set_theme(self, theme: str, *, defer_save: bool = False) -> None:
         normalized = "dark" if theme == "dark" else "light"
         changed = self.config.theme != normalized
         if changed:
             self.config.theme = normalized
-            self.config_manager.save()
+            self._schedule_or_save_config(defer_save=defer_save)
         self.theme_changed.emit(normalized)
         if changed:
             self.appearance_changed.emit()
 
-    def set_ui_preset(self, preset: str) -> None:
+    def set_ui_preset(self, preset: str, *, defer_save: bool = False) -> None:
         """Persist and broadcast UI preset changes (``linear`` | ``fluent``)."""
         normalized = "fluent" if str(preset).strip().lower() == "fluent" else "linear"
         if self.config.ui_preset != normalized:
             self.config.ui_preset = normalized
-            self.config_manager.save()
+            self._schedule_or_save_config(defer_save=defer_save)
             self.appearance_changed.emit()
 
-    def set_table_density(self, density: str) -> None:
+    def set_table_density(self, density: str, *, defer_save: bool = False) -> None:
         """Persist and broadcast table density changes (``comfortable`` | ``compact``)."""
         normalized = (
             "compact" if str(density).strip().lower() == "compact" else "comfortable"
         )
         if self.config.table_density != normalized:
             self.config.table_density = normalized
-            self.config_manager.save()
+            self._schedule_or_save_config(defer_save=defer_save)
             self.appearance_changed.emit()
 
     def undo_batch(self, batch_id: int) -> int:
@@ -237,6 +266,11 @@ class AppContext(QObject):
                 TableHeaderManager.flush_all()
             except Exception:
                 pass
-            self.config_manager.save()
+            was_pending = self._pending_config_save
+            self.flush_deferred_config_save()
+            if self._appearance_save_timer is not None:
+                self._appearance_save_timer.stop()
+            if not was_pending:
+                self.config_manager.save()
         finally:
             self.db.close()

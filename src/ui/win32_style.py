@@ -40,8 +40,22 @@ SWP_FRAMECHANGED: int = 0x0020
 
 _STYLER_ATTR = "_win32_window_styler"
 _DWM_THEME_PROP = "_win32_dwm_theme"
+_DWM_BLEND_CACHE_PROP = "_win32_dwm_blend_cache"
+_DWM_CORNER_PROP = "_win32_dwm_corner_done"
 _DWMAPI_CACHE: Optional[object] = None
 _USER32_CACHE: Optional[object] = None
+
+
+def _hex_to_rgb(hex_color: str) -> tuple[int, int, int]:
+    """Parse ``#RRGGBB`` or ``#RGB`` into an ``(r, g, b)`` 0..255 tuple."""
+    raw = str(hex_color or "").strip()
+    if raw.startswith("#"):
+        raw = raw[1:]
+    if len(raw) == 3:
+        raw = "".join(ch * 2 for ch in raw)
+    if len(raw) != 6:
+        raise ValueError(f"Expected 6-digit hex color, got {hex_color!r}")
+    return int(raw[0:2], 16), int(raw[2:4], 16), int(raw[4:6], 16)
 
 
 def hex_to_colorref(hex_color: str) -> int:
@@ -50,17 +64,19 @@ def hex_to_colorref(hex_color: str) -> int:
     Win32 ``COLORREF`` layout is ``0x00BBGGRR`` (blue in high byte, red in low
     byte). Raises ``ValueError`` for malformed color strings.
     """
-    raw = str(hex_color or "").strip()
-    if raw.startswith("#"):
-        raw = raw[1:]
-    if len(raw) == 3:
-        raw = "".join(ch * 2 for ch in raw)
-    if len(raw) != 6:
-        raise ValueError(f"Expected 6-digit hex color, got {hex_color!r}")
-    r = int(raw[0:2], 16)
-    g = int(raw[2:4], 16)
-    b = int(raw[4:6], 16)
+    r, g, b = _hex_to_rgb(hex_color)
     return (b << 16) | (g << 8) | r
+
+
+def _lerp_colorref(hex_from: str, hex_to: str, t: float) -> int:
+    """Linearly interpolate two hex colors at clamped ``t`` into BGR ``COLORREF``."""
+    clamped = 0.0 if t <= 0.0 else (1.0 if t >= 1.0 else float(t))
+    r0, g0, b0 = _hex_to_rgb(hex_from)
+    r1, g1, b1 = _hex_to_rgb(hex_to)
+    r = round(r0 + (r1 - r0) * clamped)
+    g = round(g0 + (g1 - g0) * clamped)
+    b = round(b0 + (b1 - b0) * clamped)
+    return ((b & 0xFF) << 16) | ((g & 0xFF) << 8) | (r & 0xFF)
 
 
 def _get_windows_build() -> int:
@@ -156,6 +172,68 @@ def _dwm_set_dword(dwmapi: object, hwnd: int, attr: int, value: int) -> int:
     )
 
 
+def _resolve_styleable_hwnd(
+    widget: QWidget,
+) -> Optional[tuple[int, object, object]]:
+    """Validate platform/widget guards and return ``(hwnd, dwmapi, user32)``."""
+    if not is_windows_native_platform():
+        return None
+    if not _is_styleable_window(widget):
+        return None
+    # Never force premature native handle creation for hidden widgets
+    if not widget.testAttribute(Qt.WidgetAttribute.WA_WState_Created) and not widget.isVisible():
+        return None
+
+    dwmapi, user32 = _load_win32_dlls()
+    if dwmapi is None or user32 is None:
+        return None
+
+    try:
+        hwnd = int(widget.winId())
+    except Exception:
+        return None
+    if not hwnd or not bool(user32.IsWindow(hwnd)):  # type: ignore[attr-defined]
+        return None
+    return hwnd, dwmapi, user32
+
+
+def _dwm_set_dark_mode(dwmapi: object, hwnd: int, dark_flag: int) -> None:
+    hr = _dwm_set_dword(dwmapi, hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, dark_flag)
+    if hr != 0:
+        _dwm_set_dword(dwmapi, hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1, dark_flag)
+
+
+def _nudge_win10_frame(user32: object, hwnd: int) -> None:
+    """Nudge Windows 10 non-client frame repaint on live theme switch."""
+    user32.SetWindowPos(  # type: ignore[attr-defined]
+        hwnd,
+        0,
+        0,
+        0,
+        0,
+        0,
+        SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+    )
+
+
+def _parse_blend_cache(
+    raw: object,
+) -> tuple[Optional[int], Optional[int], Optional[int], Optional[int]]:
+    if not isinstance(raw, str):
+        return None, None, None, None
+    parts = raw.split(":")
+    if len(parts) != 4:
+        return None, None, None, None
+    try:
+        dark = int(parts[0]) if parts[0] != "" else None
+        cap = int(parts[1]) if parts[1] != "" else None
+        txt = int(parts[2]) if parts[2] != "" else None
+        brd = int(parts[3]) if parts[3] != "" else None
+        return dark, cap, txt, brd
+    except ValueError:
+        return None, None, None, None
+
+
 def apply_win32_window_theme(
     widget: QWidget,
     theme: str = "light",
@@ -167,24 +245,10 @@ def apply_win32_window_theme(
     Returns ``True`` if DWM attributes were applied, or ``False`` when running
     offscreen, on a non-Windows platform, or when ``widget`` lacks a valid HWND.
     """
-    if not is_windows_native_platform():
+    resolved = _resolve_styleable_hwnd(widget)
+    if resolved is None:
         return False
-    if not _is_styleable_window(widget):
-        return False
-    # Never force premature native handle creation for hidden widgets
-    if not widget.testAttribute(Qt.WidgetAttribute.WA_WState_Created) and not widget.isVisible():
-        return False
-
-    dwmapi, user32 = _load_win32_dlls()
-    if dwmapi is None or user32 is None:
-        return False
-
-    try:
-        hwnd = int(widget.winId())
-    except Exception:
-        return False
-    if not hwnd or not bool(user32.IsWindow(hwnd)):  # type: ignore[attr-defined]
-        return False
+    hwnd, dwmapi, user32 = resolved
 
     norm_theme = "dark" if theme == "dark" else "light"
     p = palette if palette is not None else get_palette(norm_theme)
@@ -192,12 +256,11 @@ def apply_win32_window_theme(
     dark_flag = 1 if norm_theme == "dark" else 0
 
     try:
-        hr = _dwm_set_dword(dwmapi, hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, dark_flag)
-        if hr != 0:
-            _dwm_set_dword(dwmapi, hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1, dark_flag)
+        _dwm_set_dark_mode(dwmapi, hwnd, dark_flag)
 
         if build >= 22000:
             _dwm_set_dword(dwmapi, hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND)
+            widget.setProperty(_DWM_CORNER_PROP, True)
             caption_hex = p.get("win32_caption", p["bg_window"])
             text_hex = p.get("text_primary", "#F4F4F5" if norm_theme == "dark" else "#09090B")
             border_hex = p.get("win32_border", p["border_default"])
@@ -205,17 +268,85 @@ def apply_win32_window_theme(
             _dwm_set_dword(dwmapi, hwnd, DWMWA_TEXT_COLOR, hex_to_colorref(text_hex))
             _dwm_set_dword(dwmapi, hwnd, DWMWA_BORDER_COLOR, hex_to_colorref(border_hex))
         elif build >= 17763 and widget.isVisible():
-            # Nudge Windows 10 non-client frame repaint on live theme switch
-            user32.SetWindowPos(  # type: ignore[attr-defined]
-                hwnd,
-                0,
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
-            )
+            _nudge_win10_frame(user32, hwnd)
         widget.setProperty(_DWM_THEME_PROP, norm_theme)
+        widget.setProperty(_DWM_BLEND_CACHE_PROP, None)
+        return True
+    except Exception:
+        return False
+
+
+def blend_win32_window_theme(
+    widget: QWidget,
+    from_theme: str,
+    to_theme: str,
+    t: float,
+    *,
+    from_preset: Optional[str] = None,
+    to_preset: Optional[str] = None,
+) -> bool:
+    """Interpolate native DWM titlebar and border colors at progress ``t`` in ``[0, 1]``."""
+    resolved = _resolve_styleable_hwnd(widget)
+    if resolved is None:
+        return False
+    hwnd, dwmapi, user32 = resolved
+
+    clamped = 0.0 if t <= 0.0 else (1.0 if t >= 1.0 else float(t))
+    from_norm = "dark" if from_theme == "dark" else "light"
+    to_norm = "dark" if to_theme == "dark" else "light"
+    p_from = get_palette(from_norm, preset=from_preset)
+    p_to = get_palette(to_norm, preset=to_preset)
+    build = _get_windows_build()
+
+    dark_flag = 1 if (to_norm == "dark" if clamped >= 0.5 else from_norm == "dark") else 0
+    prev_dark, prev_cap, prev_txt, prev_brd = _parse_blend_cache(
+        widget.property(_DWM_BLEND_CACHE_PROP)
+    )
+    if prev_dark is None:
+        prop_theme = widget.property(_DWM_THEME_PROP)
+        if prop_theme in ("light", "dark"):
+            prev_dark = 1 if prop_theme == "dark" else 0
+
+    try:
+        if prev_dark != dark_flag:
+            _dwm_set_dark_mode(dwmapi, hwnd, dark_flag)
+            if 17763 <= build < 22000 and widget.isVisible():
+                if prev_dark is not None or clamped >= 0.5:
+                    _nudge_win10_frame(user32, hwnd)
+
+        if build >= 22000:
+            if not widget.property(_DWM_CORNER_PROP):
+                _dwm_set_dword(dwmapi, hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND)
+                widget.setProperty(_DWM_CORNER_PROP, True)
+
+            cap_from = p_from.get("win32_caption", p_from["bg_window"])
+            cap_to = p_to.get("win32_caption", p_to["bg_window"])
+            brd_from = p_from.get("win32_border", p_from["border_default"])
+            brd_to = p_to.get("win32_border", p_to["border_default"])
+            txt_from = p_from.get("text_primary", "#F4F4F5" if from_norm == "dark" else "#09090B")
+            txt_to = p_to.get("text_primary", "#F4F4F5" if to_norm == "dark" else "#09090B")
+
+            cap_ref = _lerp_colorref(cap_from, cap_to, clamped)
+            brd_ref = _lerp_colorref(brd_from, brd_to, clamped)
+            if from_norm == to_norm:
+                txt_ref = _lerp_colorref(txt_from, txt_to, clamped)
+            else:
+                txt_ref = hex_to_colorref(txt_to if clamped >= 0.5 else txt_from)
+
+            if cap_ref != prev_cap:
+                _dwm_set_dword(dwmapi, hwnd, DWMWA_CAPTION_COLOR, cap_ref)
+            if txt_ref != prev_txt:
+                _dwm_set_dword(dwmapi, hwnd, DWMWA_TEXT_COLOR, txt_ref)
+            if brd_ref != prev_brd:
+                _dwm_set_dword(dwmapi, hwnd, DWMWA_BORDER_COLOR, brd_ref)
+            widget.setProperty(
+                _DWM_BLEND_CACHE_PROP, f"{dark_flag}:{cap_ref}:{txt_ref}:{brd_ref}"
+            )
+        else:
+            widget.setProperty(_DWM_BLEND_CACHE_PROP, f"{dark_flag}:::")
+
+        if clamped >= 1.0:
+            widget.setProperty(_DWM_THEME_PROP, to_norm)
         return True
     except Exception:
         return False
@@ -234,17 +365,19 @@ class Win32WindowStyler(QObject):
     def theme(self) -> str:
         return self._theme
 
-    def set_theme(self, theme: str) -> int:
+    def set_theme(self, theme: str, exclude_widget: Optional[QWidget] = None) -> int:
         """Update active theme and re-style all current top-level windows."""
         self._theme = "dark" if theme == "dark" else "light"
-        return self.apply_to_all_windows()
+        return self.apply_to_all_windows(exclude_widget=exclude_widget)
 
-    def apply_to_all_windows(self) -> int:
+    def apply_to_all_windows(self, exclude_widget: Optional[QWidget] = None) -> int:
         """Apply current theme to every eligible top-level widget."""
         if not is_windows_native_platform():
             return 0
         count = 0
         for widget in self._app.topLevelWidgets():
+            if exclude_widget is not None and widget is exclude_widget:
+                continue
             if apply_win32_window_theme(widget, self._theme):
                 count += 1
         return count
@@ -290,16 +423,18 @@ def get_win32_window_styler(
     return styler if isinstance(styler, Win32WindowStyler) else None
 
 
-def sync_win32_theme(theme: str) -> int:
+def sync_win32_theme(theme: str, exclude_widget: Optional[QWidget] = None) -> int:
     """Synchronize native titlebars across all top-level windows to ``theme``."""
     styler = get_win32_window_styler()
     if styler is not None:
-        return styler.set_theme(theme)
+        return styler.set_theme(theme, exclude_widget=exclude_widget)
     app = QApplication.instance()
     if not isinstance(app, QApplication) or not is_windows_native_platform():
         return 0
     count = 0
     for widget in app.topLevelWidgets():
+        if exclude_widget is not None and widget is exclude_widget:
+            continue
         if apply_win32_window_theme(widget, theme):
             count += 1
     return count

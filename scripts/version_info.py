@@ -29,7 +29,7 @@ def read_project_version(project_root: Optional[Path] = None) -> str:
     root = Path(project_root) if project_root is not None else PROJECT_ROOT
     pyproject = root / "pyproject.toml"
     if not pyproject.is_file():
-        return "2.2.0"
+        return "2.3.0"
 
     raw = pyproject.read_text(encoding="utf-8")
     try:
@@ -41,7 +41,7 @@ def read_project_version(project_root: Optional[Path] = None) -> str:
         pass
 
     match = re.search(r'(?m)^\s*version\s*=\s*"([^"]+)"', raw)
-    return match.group(1).strip() if match else "2.2.0"
+    return match.group(1).strip() if match else "2.3.0"
 
 
 def parse_version_tuple(version_str: str) -> tuple[int, int, int, int]:
