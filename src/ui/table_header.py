@@ -13,8 +13,8 @@ from dataclasses import dataclass
 from typing import Any, Optional, Sequence
 from weakref import WeakSet
 
-from PySide6.QtCore import QObject, QPoint, Qt, QTimer, Signal
-from PySide6.QtGui import QAction, QFont, QFontMetrics
+from PySide6.QtCore import QEvent, QObject, QPoint, Qt, QTimer, Signal
+from PySide6.QtGui import QAction, QFont, QFontMetrics, QMouseEvent
 from PySide6.QtWidgets import QHeaderView, QMenu, QTableView, QWidget
 
 from src.core.config import TableLayoutState
@@ -82,6 +82,7 @@ class TableHeaderManager(QObject):
         *,
         persist: bool = True,
         dynamic: bool = False,
+        dataset_key: Optional[str] = None,
         parent: Optional[QObject] = None,
     ) -> None:
         super().__init__(parent if parent is not None else table_view)
@@ -94,10 +95,13 @@ class TableHeaderManager(QObject):
         self._ctx: Optional[Any] = ctx
         self._persist: bool = bool(persist and ctx is not None and self._table_id and not dynamic)
         self._dynamic: bool = bool(dynamic)
+        self._dataset_key: Optional[str] = dataset_key
 
         self._restoring: bool = False
         self._dirty_save: bool = False
         self._destroyed: bool = False
+        self._user_customized_widths: bool = False
+        self._header_vp_filtered: bool = False
         self._sort_col: int = -1
         self._sort_order: Qt.SortOrder = Qt.SortOrder.AscendingOrder
 
@@ -110,6 +114,7 @@ class TableHeaderManager(QObject):
         prev = getattr(table_view, "_table_header_manager", None)
         if isinstance(prev, TableHeaderManager) and prev is not self:
             prev.detach()
+            prev.deleteLater()
         setattr(table_view, "_table_header_manager", self)
 
         self._configure_header()
@@ -152,6 +157,7 @@ class TableHeaderManager(QObject):
         ctx: Optional[Any] = None,
         *,
         table_id: str = "",
+        dataset_key: Optional[str] = None,
     ) -> "TableHeaderManager":
         """Attach a non-persistent manager for dynamic-column tables (Excel/CSV/Merge)."""
         specs = cls._build_dynamic_specs(table_view)
@@ -162,6 +168,7 @@ class TableHeaderManager(QObject):
             ctx=ctx,
             persist=False,
             dynamic=True,
+            dataset_key=dataset_key,
         )
 
     @classmethod
@@ -266,6 +273,43 @@ class TableHeaderManager(QObject):
         header.sectionMoved.connect(self._on_section_moved)
         header.sectionResized.connect(self._on_section_resized)
         header.sortIndicatorChanged.connect(self._on_sort_indicator_changed)
+        vp = header.viewport()
+        if vp is not None:
+            vp.installEventFilter(self)
+            self._header_vp_filtered = True
+
+    def _restore_header_clickable(self) -> None:
+        if self._destroyed:
+            return
+        try:
+            self._table.horizontalHeader().setSectionsClickable(True)
+        except RuntimeError:
+            pass
+
+    def eventFilter(self, watched: QObject, event: QEvent) -> bool:
+        if self._destroyed:
+            return False
+        try:
+            header = self._table.horizontalHeader()
+            vp = header.viewport()
+        except RuntimeError:
+            return False
+        if watched is not vp:
+            return False
+        ev_type = event.type()
+        if ev_type == QEvent.Type.MouseButtonPress and isinstance(event, QMouseEvent):
+            if event.button() == Qt.MouseButton.LeftButton:
+                sec = header.logicalIndexAt(event.position().toPoint())
+                sortable = (
+                    bool(self._columns[sec].sortable)
+                    if 0 <= sec < len(self._columns)
+                    else True
+                )
+                header.setSectionsClickable(sortable)
+        elif ev_type in (QEvent.Type.MouseButtonRelease, QEvent.Type.MouseButtonDblClick):
+            if not header.sectionsClickable():
+                QTimer.singleShot(0, self._restore_header_clickable)
+        return False
 
     def detach(self) -> None:
         """Disconnect header signals and stop timers before replacement."""
@@ -274,6 +318,12 @@ class TableHeaderManager(QObject):
         if not self._destroyed:
             try:
                 header = self._table.horizontalHeader()
+                if self._header_vp_filtered:
+                    vp = header.viewport()
+                    if vp is not None:
+                        vp.removeEventFilter(self)
+                    self._header_vp_filtered = False
+                header.setSectionsClickable(True)
                 for sig, slot in (
                     (header.customContextMenuRequested, self._on_header_context_menu),
                     (header.sectionMoved, self._on_section_moved),
@@ -339,7 +389,12 @@ class TableHeaderManager(QObject):
             )
         return specs
 
-    def sync_dynamic_columns(self, *, auto_fit: bool = True) -> None:
+    def sync_dynamic_columns(
+        self,
+        *,
+        auto_fit: bool = True,
+        dataset_key: Optional[str] = None,
+    ) -> None:
         """Rebuild dynamic column specs after a dynamic model loads new headers."""
         if self._destroyed:
             return
@@ -347,17 +402,43 @@ class TableHeaderManager(QObject):
         old_labels = [s.label for s in self._columns]
         new_labels = [s.label for s in new_specs]
         same_schema = bool(new_specs) and old_labels == new_labels
+        dataset_changed = dataset_key is not None and dataset_key != self._dataset_key
+        if dataset_key is not None:
+            self._dataset_key = dataset_key
 
         self._columns = new_specs
         self._key_to_logical = {spec.key: idx for idx, spec in enumerate(self._columns)}
 
         if not self._columns:
             self._sort_col = -1
+            self._sort_order = Qt.SortOrder.AscendingOrder
             return
 
-        if same_schema:
+        if same_schema and not dataset_changed:
+            header = self._table.horizontalHeader()
+            col_count = min(header.count(), len(self._columns))
+            self._restoring = True
+            try:
+                header.blockSignals(True)
+                header.setSortIndicator(-1, Qt.SortOrder.AscendingOrder)
+                self._sort_col = -1
+                self._sort_order = Qt.SortOrder.AscendingOrder
+                for logical_idx in range(col_count):
+                    spec = self._columns[logical_idx]
+                    visible = True if spec.lock_visible else bool(spec.default_visible)
+                    header.setSectionHidden(logical_idx, not visible)
+                    if visible and header.sectionSize(logical_idx) < max(_MIN_COL_WIDTH, spec.min_width):
+                        self._table.setColumnWidth(
+                            logical_idx, _clamp_width(spec.default_width, spec.min_width)
+                        )
+            finally:
+                header.blockSignals(False)
+                self._restoring = False
+            if auto_fit and not self._user_customized_widths:
+                self.auto_fit_all()
             return
 
+        self._user_customized_widths = False
         self._apply_default_layout()
         if auto_fit:
             self.auto_fit_all()
@@ -414,6 +495,7 @@ class TableHeaderManager(QObject):
 
             self._sort_col = -1
             self._sort_order = Qt.SortOrder.AscendingOrder
+            self._user_customized_widths = False
             header.blockSignals(False)
             self._table.setSortingEnabled(True)
         finally:
@@ -495,7 +577,11 @@ class TableHeaderManager(QObject):
             # 4. Sort state (resolved before enabling sorting to prevent spurious col-0 sort)
             if saved.sort_col:
                 cand = self._key_to_logical.get(saved.sort_col, -1)
-                if 0 <= cand < col_count and self._columns[cand].sortable:
+                if (
+                    0 <= cand < col_count
+                    and self._columns[cand].sortable
+                    and not header.isSectionHidden(cand)
+                ):
                     sort_logical = cand
                     sort_order = (
                         Qt.SortOrder.DescendingOrder
@@ -724,7 +810,7 @@ class TableHeaderManager(QObject):
 
         def _add_toggle_action(idx: int, spec: ColumnSpec) -> None:
             is_visible = not header.isSectionHidden(idx)
-            act = QAction(spec.label, menu)
+            act = QAction(spec.label.replace("&", "&&"), menu)
             act.setCheckable(True)
             act.setChecked(is_visible)
             act.setData(spec.key)
@@ -778,7 +864,11 @@ class TableHeaderManager(QObject):
         if self._destroyed or not self._columns:
             return
         menu = self.build_column_menu(logical_section=logical_section)
-        menu.exec(global_pos)
+        menu.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
+        try:
+            menu.exec(global_pos)
+        finally:
+            menu.deleteLater()
 
     def _on_header_context_menu(self, pos: QPoint) -> None:
         if self._destroyed or not self._columns:
@@ -802,6 +892,7 @@ class TableHeaderManager(QObject):
             return
         if new_size <= 0:
             return
+        self._user_customized_widths = True
         if 0 <= logical < len(self._columns):
             spec = self._columns[logical]
             min_w = max(_MIN_COL_WIDTH, spec.min_width)
