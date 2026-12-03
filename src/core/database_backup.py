@@ -6,7 +6,10 @@ symbols and import paths on ``src.core.database`` 100% backward-compatible.
 
 from __future__ import annotations
 
+import errno
+import os
 import re
+import shutil
 import sqlite3
 import threading
 import uuid
@@ -146,6 +149,12 @@ class DatabaseBackupMixin:
         raise NotImplementedError
 
     def _init_schema(self) -> None:  # pragma: no cover - provided by host class
+        raise NotImplementedError
+
+    def open(self, db_path: str | Path) -> Path | str:  # pragma: no cover - host class
+        raise NotImplementedError
+
+    def close(self) -> None:  # pragma: no cover - provided by host class
         raise NotImplementedError
 
     @staticmethod
@@ -380,3 +389,127 @@ class DatabaseBackupMixin:
                     raise DatabaseError(
                         f"无法删除数据库文件「{p.name}」（可能正被其他进程占用）：{exc}"
                     ) from exc
+
+    @staticmethod
+    def _move_path(src: Path, dst: Path) -> None:
+        try:
+            os.replace(src, dst)
+        except OSError as exc:
+            if exc.errno == errno.EXDEV:
+                shutil.move(str(src), str(dst))
+            else:
+                raise
+
+    def _migrate_backups_on_rename(
+        self,
+        old_path: Path,
+        target: Path,
+        *,
+        is_case_only: bool,
+    ) -> None:
+        old_backup_dir = old_path.parent / "backups"
+        new_backup_dir = target.parent / "backups"
+        if not old_backup_dir.is_dir():
+            return
+        if old_path.stem == target.stem and old_backup_dir == new_backup_dir:
+            return
+        backups = self._list_backups_in_dir(old_backup_dir, old_path.stem)
+        if not backups:
+            return
+        try:
+            new_backup_dir.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            return
+        for bak in backups:
+            suffix_part = bak.name[len(old_path.stem) :]
+            new_bak = new_backup_dir / f"{target.stem}{suffix_part}"
+            try:
+                if is_case_only and old_backup_dir == new_backup_dir:
+                    tmp_bak = bak.parent / f".{bak.name}.{uuid.uuid4().hex[:8]}.rename_tmp"
+                    self._move_path(bak, tmp_bak)
+                    self._move_path(tmp_bak, new_bak)
+                elif not new_bak.exists():
+                    self._move_path(bak, new_bak)
+            except OSError:
+                pass
+
+    def rename_database_file(self, new_path: str | Path) -> Path:
+        """WAL-checkpoint, close, atomically rename the active DB and sidecars, and reopen."""
+        with self._lock:
+            if self.is_memory:
+                raise DatabaseError("内存数据库不支持重命名文件。")
+            old_raw = Path(self._db_path).expanduser()
+            old_path = old_raw.parent.resolve() / old_raw.name
+            new_raw = Path(new_path).expanduser()
+            target = (new_raw.parent.resolve() / new_raw.name) if new_raw.name else new_raw.resolve()
+            if str(target) == str(old_path):
+                return old_path
+
+            is_case_only = os.path.normcase(str(target)) == os.path.normcase(str(old_path))
+            if not is_case_only:
+                for suffix in ("", "-wal", "-shm"):
+                    if Path(f"{target}{suffix}").exists():
+                        raise DatabaseError(f"目标数据库文件已存在：{target}")
+
+            target.parent.mkdir(parents=True, exist_ok=True)
+            self.close()
+
+            if not old_path.exists():
+                raise DatabaseError(f"原数据库文件不存在：{old_path}")
+
+            pairs = [
+                (Path(f"{old_path}{sfx}"), Path(f"{target}{sfx}"))
+                for sfx in ("", "-wal", "-shm")
+                if Path(f"{old_path}{sfx}").exists()
+            ]
+
+            if is_case_only:
+                staged: List[Tuple[Path, Path, Path]] = []
+                completed: List[Tuple[Path, Path]] = []
+                try:
+                    for src, dst in pairs:
+                        tmp = src.parent / f".{src.name}.{uuid.uuid4().hex[:8]}.rename_tmp"
+                        self._move_path(src, tmp)
+                        staged.append((src, tmp, dst))
+                    for src, tmp, dst in staged:
+                        self._move_path(tmp, dst)
+                        completed.append((dst, src))
+                except OSError as exc:
+                    for dst_f, src_f in reversed(completed):
+                        try:
+                            self._move_path(dst_f, src_f)
+                        except OSError:
+                            pass
+                    done_srcs = {src_f for _, src_f in completed}
+                    for src_f, tmp_f, _ in reversed(staged):
+                        if src_f not in done_srcs and tmp_f.exists():
+                            try:
+                                self._move_path(tmp_f, src_f)
+                            except OSError:
+                                pass
+                    try:
+                        self.open(old_path)
+                    except DatabaseError:
+                        pass
+                    raise DatabaseError(f"重命名数据库文件失败：{exc}") from exc
+            else:
+                moved: List[Tuple[Path, Path]] = []
+                try:
+                    for src, dst in pairs:
+                        self._move_path(src, dst)
+                        moved.append((dst, src))
+                except OSError as exc:
+                    for dst_f, src_f in reversed(moved):
+                        try:
+                            self._move_path(dst_f, src_f)
+                        except OSError:
+                            pass
+                    try:
+                        self.open(old_path)
+                    except DatabaseError:
+                        pass
+                    raise DatabaseError(f"重命名数据库文件失败：{exc}") from exc
+
+            self._migrate_backups_on_rename(old_path, target, is_case_only=is_case_only)
+            self.open(target)
+            return target
