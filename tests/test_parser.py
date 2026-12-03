@@ -19,7 +19,7 @@ from src.core.normalizer import (
     normalize_serial_number,
     normalize_width,
 )
-from src.core.parser import CodeParser, parse_code
+from src.core.parser import CodeParser, normalize_manual_code, parse_code
 from src.core.rules import RuleRegistry
 
 
@@ -905,3 +905,102 @@ def test_v13_ranking_prefix_lines_extract_only_real_code(
 ) -> None:
     results = parser.parse_line(ranked_line)
     assert [r.canonical_code for r in results] == [expected_code]
+
+
+# ---------------------------------------------------------------------------
+# 16. v2.1.0 Hardening: domain/TLD, catalog vs ranking, Stage 3, P1 & manual
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize(
+    "raw, expected_code, expected_tags",
+    [
+        ("ABC-123-C.cn.mp4", "ABC-123", ["字幕"]),
+        ("ABC-123-UC.live.mp4", "ABC-123", ["特殊版", "字幕"]),
+        ("ABC-123.1080p.cn.mp4", "ABC-123", ["FHD"]),
+        ("ABC-123.chs.vip.mp4", "ABC-123", ["字幕"]),
+        ("n0123.cc.mp4", "N0123", []),
+        ("k1234.tv.mp4", "K1234", []),
+        ("300ABC123.vip.mp4", "300ABC-123", []),
+        ("118abc00123.vip.mp4", "ABC-123", []),
+        ("ABC.123.vip.mp4", "ABC-123", []),
+        ("FC2.PPV.1234567.cn.mp4", "FC2-PPV-1234567", []),
+    ],
+)
+def test_v21_domain_cleaner_preserves_multisuffix_and_compact_stems(
+    parser: CodeParser, raw: str, expected_code: str, expected_tags: list[str]
+) -> None:
+    res = parser.parse_single(raw)
+    assert res.recognized is True
+    assert res.canonical_code == expected_code
+    for tag in expected_tags:
+        assert tag in res.tags
+    assert parser.parse_single("www.site.com").recognized is False
+    assert parser.parse_single("foo.bar.cn").recognized is False
+    assert parser.parse_single("abc.com@DEF-456.mp4").canonical_code == "DEF-456"
+
+
+@pytest.mark.parametrize(
+    "raw, expected_code",
+    [
+        ("NO-001.mp4", "NO-001"),
+        ("RANK-123.mp4", "RANK-123"),
+        ("PAGE-123.mp4", "PAGE-123"),
+        ("TOP-100.mp4", "TOP-100"),
+        ("NO1-001.mp4", "NO1-001"),
+        ("ITEM001.mp4", "ITEM-001"),
+        ("VIP-A-001.mp4", "VIP-A-001"),
+    ],
+)
+def test_v21_genuine_catalog_codes_allowed_while_ranking_noise_blocked(
+    parser: CodeParser, raw: str, expected_code: str
+) -> None:
+    res = parser.parse_single(raw)
+    assert res.recognized is True
+    assert res.canonical_code == expected_code
+    assert [r.canonical_code for r in parser.parse_line("Top 10 ABC-123")] == ["ABC-123"]
+    assert [r.canonical_code for r in parser.parse_line("No.1 ABC-123")] == ["ABC-123"]
+
+
+def test_v21_stage3_filters_generic_dirs_before_slicing(parser: CodeParser) -> None:
+    res = parser.parse_line(
+        "1.mp4",
+        full_path=r"D:\Root\ABC-123\CD1\4K\1.mp4",
+        source_type="folder",
+        source_name=r"D:\Root",
+    )[0]
+    assert res.recognized is True
+    assert res.canonical_code == "ABC-123"
+    assert res.from_parent is True
+    assert res.part == "CD1"
+    assert "4K" in res.tags
+
+    deep = parser.parse_line(
+        "clip.mp4",
+        full_path=r"D:\Root\XYZ-999\DISC1\PART1\1080P\BDMV\VIDEO_TS\SUBS\clip.mp4",
+    )[0]
+    assert deep.recognized is True
+    assert deep.canonical_code == "XYZ-999"
+
+
+def test_v21_p1_glued_compact_and_short_hyphen_formats(parser: CodeParser) -> None:
+    r_c = parser.parse_single("ABC123C.mp4")
+    assert r_c.canonical_code == "ABC-123" and "字幕" in r_c.tags
+
+    r_uc = parser.parse_single("ABC123UC.mp4")
+    assert r_uc.canonical_code == "ABC-123" and {"特殊版", "字幕"}.issubset(r_uc.tags)
+
+    assert parser.parse_single("1000PRO1234.mp4").canonical_code == "1000PRO-1234"
+    assert parser.parse_single("200ABC001.mp4").canonical_code == "200ABC-001"
+    assert parser.parse_single("N-0123.mp4").canonical_code == "N-0123"
+    assert parser.parse_single("K-1234.mp4").canonical_code == "K-1234"
+    assert parser.parse_single("PRJ0042r.mp4").canonical_code == "PRJ-0042"
+    assert parser.parse_single("PRJ-0042.mp4").canonical_code == "PRJ-0042"
+
+
+def test_v21_normalize_manual_code_contract() -> None:
+    assert normalize_manual_code("ABC123") == ("ABC-123", "ABC", "123")
+    assert normalize_manual_code("  abc-123\r\n") == ("ABC-123", "ABC", "123")
+    assert CodeParser.normalize_manual_code("ABC123") == ("ABC-123", "ABC", "123")
+    assert CodeParser().normalize_manual_code("M2-SUB-1234567") == ("M2-SUB-1234567", "M2-SUB", "1234567")
+    assert normalize_manual_code("XY12") == ("XY-12", "XY", "12")
+    assert normalize_manual_code("foo\nbar\rbaz") == ("FOO BAR BAZ", "FOO BAR BAZ", "")
+    assert normalize_manual_code(" \r\n ") == ("", "", "")
