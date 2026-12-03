@@ -36,10 +36,10 @@ from PySide6.QtWidgets import (
 
 from src.core.config import APP_NAME, get_app_base_dir, get_resource_path, is_frozen
 from src.ui.app_context import AppContext
-from src.ui.delegates import sync_widget_craft_theme
+from src.ui.delegates import apply_table_density, sync_widget_craft_theme
 from src.ui.icons import get_brand_pixmap, get_icon
 from src.ui.proxy_style import sync_app_style_theme
-from src.ui.theme import build_stylesheet, get_palette
+from src.ui.theme import build_stylesheet, get_palette, set_active_appearance
 from src.ui.view_compare import CompareView
 from src.ui.view_duplicates import DuplicatesView
 from src.ui.view_import import ImportView
@@ -49,7 +49,7 @@ from src.ui.view_tables import TablesView
 from src.ui.widgets import ScrollableDetailDialog, ToastNotification, WorkspaceSwitcher
 from src.ui.win32_style import sync_win32_theme
 
-_FALLBACK_VERSION = "2.0.0"
+_FALLBACK_VERSION = "2.1.0"
 
 
 def _resolve_app_version() -> str:
@@ -105,18 +105,19 @@ class MainWindow(QMainWindow):
 
     # Stack index -> (label, icon_name, tooltip)
     _NAV_META: dict[int, tuple[str, str, str]] = {
-        0: ("数据总库", "database", "数据总库 (Ctrl+1)"),
-        1: ("批量导入", "upload", "批量导入 (Ctrl+2)"),
-        2: ("多表工作台", "table", "多表工作台 (Ctrl+3)"),
-        3: ("查重与对比", "git-compare", "查重与对比 (Ctrl+4)"),
-        4: ("重复项中心", "layers", "重复项中心 (Ctrl+5)"),
-        5: ("规则与设置", "settings", "规则与设置 (Ctrl+6)"),
+        0: ("数据总库", "database", "数据总库 · Ctrl+1"),
+        1: ("批量导入", "upload", "批量导入 · Ctrl+2"),
+        2: ("多表工作台", "table", "多表工作台 · Ctrl+3"),
+        3: ("查重与对比", "git-compare", "查重与对比 · Ctrl+4"),
+        4: ("重复项中心", "layers", "重复项中心 · Ctrl+5"),
+        5: ("规则与设置", "settings", "规则与设置 · Ctrl+6"),
     }
 
     def __init__(self, ctx: AppContext, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
         self.ctx = ctx
         self._is_shut_down = False
+        self._geometry_saved = False
         self._dirty_views: set[int] = set()
         self._shortcuts: list[QShortcut] = []
         self._nav_buttons: list[QPushButton] = []
@@ -130,14 +131,17 @@ class MainWindow(QMainWindow):
         if icon_path.is_file():
             self.setWindowIcon(QIcon(str(icon_path)))
 
+        self._sync_appearance_state()
         self._setup_ui()
         self._setup_shortcuts()
         self._restore_geometry()
         self._apply_theme(self.ctx.config.theme)
 
         self.ctx.data_changed.connect(self._on_data_changed)
+        self.ctx.db_about_to_switch.connect(self._on_db_about_to_switch)
         self.ctx.db_switched.connect(self._on_db_switched)
         self.ctx.theme_changed.connect(self._apply_theme)
+        self.ctx.appearance_changed.connect(self._on_appearance_changed)
         self.ctx.toast_requested.connect(self._show_toast)
 
         self._refresh_workspace_and_badges()
@@ -260,7 +264,7 @@ class MainWindow(QMainWindow):
 
         ver_pill = QLabel(APP_VERSION)
         ver_pill.setProperty("badge", "muted")
-        ver_pill.setToolTip(f"{APP_NAME} {APP_VERSION} · 本地离线运行")
+        ver_pill.setToolTip(f"{APP_NAME} {APP_VERSION}")
         footer_row.addWidget(ver_pill, 0, Qt.AlignmentFlag.AlignVCenter)
         footer_row.addStretch(1)
 
@@ -326,6 +330,20 @@ class MainWindow(QMainWindow):
         sc_find.activated.connect(self._focus_active_search)
         self._shortcuts.append(sc_find)
 
+        sc_clip = QShortcut(QKeySequence("Ctrl+Shift+V"), self)
+        sc_clip.setContext(Qt.ShortcutContext.WindowShortcut)
+        sc_clip.activated.connect(self._quick_compare_clipboard)
+        self._shortcuts.append(sc_clip)
+
+    def _quick_compare_clipboard(self) -> None:
+        clipboard = QApplication.clipboard()
+        text = clipboard.text().strip() if clipboard is not None else ""
+        if not text:
+            self.ctx.notify("剪贴板为空", "info")
+            return
+        self.switch_view(3)
+        self.compare_view.quick_compare_clipboard_text(text)
+
     def _mark_inactive_views_dirty(self) -> None:
         current_idx = self._stack.currentIndex()
         for idx in range(len(self._views)):
@@ -335,6 +353,15 @@ class MainWindow(QMainWindow):
     def _on_data_changed(self) -> None:
         self._refresh_stats()
         self._mark_inactive_views_dirty()
+
+    def _on_db_about_to_switch(self) -> None:
+        for view in self._views:
+            hook = getattr(view, "cancel_active_workers", None) or getattr(view, "shutdown", None)
+            if callable(hook):
+                try:
+                    hook()
+                except Exception:
+                    pass
 
     def _on_db_switched(self, _path: str = "") -> None:
         self._refresh_workspace_and_badges()
@@ -405,11 +432,9 @@ class MainWindow(QMainWindow):
             dup_badge.setVisible(bool(text))
 
         if duplicate_groups > 0:
-            self._dup_nav_btn.setToolTip(
-                f"重复项中心 (Ctrl+5) — 当前共有 {duplicate_groups:,} 组重复编码"
-            )
+            self._dup_nav_btn.setToolTip(f"重复项中心 · {duplicate_groups:,} 组")
         else:
-            self._dup_nav_btn.setToolTip("重复项中心 (Ctrl+5)")
+            self._dup_nav_btn.setToolTip("重复项中心 · Ctrl+5")
 
     def _on_db_selected(self, target: str) -> None:
         if not target:
@@ -494,7 +519,7 @@ class MainWindow(QMainWindow):
         """Safely open the local directory containing the active database file."""
         raw = str(Path(self.ctx.db.db_path).resolve())
         if raw.startswith("\\\\") or raw.startswith("//") or "://" in raw:
-            self.ctx.notify("出于安全考虑，不支持直接打开网络共享 (UNC) 路径", "warning")
+            self.ctx.notify("不支持直接打开网络共享路径", "warning")
             return
         db_path = Path(raw)
         try:
@@ -517,16 +542,27 @@ class MainWindow(QMainWindow):
         next_theme = "light" if self.ctx.config.theme == "dark" else "dark"
         self.ctx.set_theme(next_theme)
 
+    def _sync_appearance_state(self) -> tuple[str, str]:
+        preset = getattr(self.ctx.config, "ui_preset", "linear")
+        density = getattr(self.ctx.config, "table_density", "comfortable")
+        set_active_appearance(preset, density)
+        return preset, density
+
+    def _on_appearance_changed(self) -> None:
+        self._apply_theme(self.ctx.config.theme)
+
     def _apply_theme(self, theme: str) -> None:
         norm = "dark" if theme == "dark" else "light"
-        p = get_palette(norm)
+        preset, density = self._sync_appearance_state()
+        p = get_palette(norm, preset=preset)
 
         sync_app_style_theme(norm)
         app = QApplication.instance()
         if app is not None:
-            app.setStyleSheet(build_stylesheet(norm))
+            app.setStyleSheet(build_stylesheet(norm, preset=preset, density=density))
         sync_win32_theme(norm)
         sync_widget_craft_theme(self, norm)
+        apply_table_density(self, density)
 
         self._brand_icon_label.setPixmap(get_brand_pixmap(size=26, theme=norm))
         self.workspace_switcher.apply_theme(norm)
@@ -636,6 +672,26 @@ class MainWindow(QMainWindow):
         except Exception:
             pass
 
+    def _save_window_geometry(self) -> None:
+        if self._geometry_saved:
+            return
+        self._geometry_saved = True
+        self._flush_table_headers()
+        b64 = bytes(self.saveGeometry().toBase64()).decode("ascii")
+        self.ctx.config_manager.update_window_geometry(
+            width=self.width(),
+            height=self.height(),
+            x=self.x(),
+            y=self.y(),
+            maximized=self.isMaximized(),
+            qt_geometry_b64=b64,
+        )
+        if self._is_shut_down:
+            try:
+                self.ctx.config_manager.save()
+            except Exception:
+                pass
+
     def shutdown(self) -> None:
         """Stop all view background workers and flush pending table layouts cleanly."""
         if self._is_shut_down:
@@ -653,16 +709,7 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event: QCloseEvent) -> None:
         try:
-            self._flush_table_headers()
-            b64 = bytes(self.saveGeometry().toBase64()).decode("ascii")
-            self.ctx.config_manager.update_window_geometry(
-                width=self.width(),
-                height=self.height(),
-                x=self.x(),
-                y=self.y(),
-                maximized=self.isMaximized(),
-                qt_geometry_b64=b64,
-            )
+            self._save_window_geometry()
             self.shutdown()
         finally:
             super().closeEvent(event)
