@@ -24,7 +24,7 @@ from src.ui.compare_ab_models import (
     _AB_MAX_DIRECT_PASTE_LINES, _AB_VISUAL_PREVIEW_LINES, _COMPARE_FILE_FILTER,
     ChecklistTableModel, CoverageBannerWidget, MatchedDetailTableModel, MissingOnlyTableModel,
     OnlyInATableModel, _DroppablePlainTextEdit, _SourceSideState, _build_files_preview_text,
-    _repolish, _stop_worker_safely, build_ab_table_view, load_ab_side_items,
+    _repolish, _stop_worker_safely, build_ab_table_view, get_ctx_db_display_name, load_ab_side_items,
 )
 from src.ui.delegates import apply_slim_scrollbars, enhance_table_view
 from src.ui.icons import get_icon
@@ -88,12 +88,7 @@ class CompareABMixin:
 
         cards_row = QHBoxLayout()
         cards_row.setSpacing(8)
-        cards_row.addWidget(
-            self._build_ab_source_card(
-                side="A", title="基准 A",
-                placeholder="载入总库、拖入文件或粘贴清单...",
-            ), 1,
-        )
+        cards_row.addWidget(self._build_ab_source_card(side="A", title="基准 A", placeholder="载入总库、拖入文件或粘贴清单..."), 1)
         swap_col = QVBoxLayout()
         swap_col.addStretch()
         self._btn_swap_ab = _ab_btn(tooltip="互换清单 A 与清单 B", slot=self.swap_ab_sides)
@@ -101,12 +96,7 @@ class CompareABMixin:
         swap_col.addWidget(self._btn_swap_ab, 0, Qt.AlignmentFlag.AlignCenter)
         swap_col.addStretch()
         cards_row.addLayout(swap_col)
-        cards_row.addWidget(
-            self._build_ab_source_card(
-                side="B", title="目标 B",
-                placeholder="拖入文件或粘贴待核对清单...",
-            ), 1,
-        )
+        cards_row.addWidget(self._build_ab_source_card(side="B", title="目标 B", placeholder="拖入文件或粘贴待核对清单..."), 1)
         top_layout.addLayout(cards_row)
 
         ctrl_row = QHBoxLayout()
@@ -232,6 +222,7 @@ class CompareABMixin:
         editor.setMaximumHeight(92)
         apply_slim_scrollbars(editor, self.ctx.config.theme)
         editor.files_dropped.connect(lambda paths, s=side: self.set_ab_files(s, paths))
+        editor.submit_requested.connect(self.run_ab_compare)
         editor.textChanged.connect(lambda s=side: self._on_ab_editor_text_changed(s))
         card_layout.addWidget(editor)
         self._ab_editors[side] = editor
@@ -396,11 +387,21 @@ class CompareABMixin:
         ro = self._is_worker_running(self._ab_worker) or st.kind in ("db", "files") or (st.full_text_override is not None)
         self._ab_editors[side].setReadOnly(ro)
 
+    def _apply_db_side_badge(self, side: str, db_path: str, total: int, *, tone: Optional[str] = None) -> str:
+        disp = get_ctx_db_display_name(self.ctx, db_path)
+        short_db = disp if len(disp) <= 10 else f"{disp[:9]}…"
+        self._ab_sides[side].db_name = disp
+        self._ab_sides[side].db_count = self._ab_sides[side].line_count = total
+        self._set_side_badge(
+            side, f"当前总库 · {short_db} · {total:,}", tone or ("success" if total > 0 else "muted"),
+            tooltip=f"{disp} · {db_path}（{total:,} 条）",
+        )
+        return disp
+
     def load_db_to_ab_side(self, side: str) -> int:
         if side not in ("A", "B"):
             return 0
-        stats = self.ctx.db.get_stats()
-        total = stats.total_records
+        total = self.ctx.db.get_stats().total_records
         if total <= 0:
             self.ctx.notify("当前数据库为空", "warning")
             return 0
@@ -408,12 +409,12 @@ class CompareABMixin:
         lines = [f"{r.canonical_code}  |  {r.file_name or r.raw_text}" for r in self.ctx.db.query_records(limit=120, sort_by="id", sort_desc=False)]
         if total > len(lines):
             lines.append(f"... 共 {total:,} 条")
-        self._ab_sides[side] = _SourceSideState(kind="db", db_path=db_path, db_name=Path(db_path).name, db_count=total, line_count=total)
+        self._ab_sides[side] = _SourceSideState(kind="db", db_path=db_path)
+        disp = self._apply_db_side_badge(side, db_path, total, tone="success")
         self._set_editor_text_silently(side, "\n".join(lines))
         self._sync_ab_editor_readonly(side)
-        self._set_side_badge(side, f"当前总库 · {total:,}", "success", tooltip=f"{db_path}（{total:,} 条）")
         self._update_ab_run_button()
-        self.ctx.notify(f"已载入总库至 {side}（{total:,} 条）", "success")
+        self.ctx.notify(f"已载入 {disp} 至 {side}（{total:,} 条）", "success")
         return total
 
     def _pick_ab_files(self, side: str) -> None:
@@ -554,11 +555,12 @@ class CompareABMixin:
         for side in ("A", "B"):
             if self._ab_sides[side].kind == "db":
                 stats = stats or self.ctx.db.get_stats()
-                self._ab_sides[side].db_count = self._ab_sides[side].line_count = stats.total_records
-                self._set_side_badge(
-                    side, f"当前总库 · {stats.total_records:,}", "success" if stats.total_records > 0 else "muted"
-                )
+                db_path = self._ab_sides[side].db_path or str(self.ctx.db.db_path)
+                self._apply_db_side_badge(side, db_path, stats.total_records)
         self._update_ab_run_button()
+
+    def _on_ab_db_renamed(self, _db_path: str = "") -> None:
+        self._on_ab_data_changed()
 
     def _refresh_ab_icons(self, theme: str) -> None:
         p = get_palette(theme)
