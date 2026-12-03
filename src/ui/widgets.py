@@ -304,7 +304,8 @@ class WorkspaceSwitcher(QPushButton):
             return a.strip().lower() == b.strip().lower()
 
     def _update_elided_title(self) -> None:
-        avail_w = max(72, self.width() - 64)
+        base_w = self.width() - 64 if self.isVisible() or self.width() > 160 else 140
+        avail_w = max(72, base_w)
         fm = QFontMetrics(self._title_label.font())
         self._title_label.setText(fm.elidedText(self._display_name, Qt.TextElideMode.ElideRight, avail_w))
 
@@ -363,7 +364,8 @@ class WorkspaceSwitcher(QPushButton):
                 path_obj = Path(item)
                 stem = self._clean_stem(item)
                 is_current = self._same_path(item, self._current_path)
-                is_missing = not is_current and not path_obj.is_file()
+                is_unc = item.startswith(("\\\\", "//"))
+                is_missing = False if is_unc else (not is_current and not path_obj.is_file())
                 label = f"{stem}  ({path_obj.parent.name})" if stem_counts.get(stem.lower(), 0) > 1 and path_obj.parent.name else stem
                 if is_missing:
                     label = f"{label}  [缺失]"
@@ -388,7 +390,12 @@ class WorkspaceSwitcher(QPushButton):
         return menu
 
     def _open_menu(self) -> None:
-        self.build_menu().exec(self.mapToGlobal(QPoint(0, self.height() + 4)))
+        menu = self.build_menu()
+        menu.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
+        try:
+            menu.exec(self.mapToGlobal(QPoint(0, self.height() + 4)))
+        finally:
+            menu.deleteLater()
 
     def resizeEvent(self, event: QResizeEvent) -> None:
         super().resizeEvent(event)
@@ -529,57 +536,6 @@ class EmptyStateWidget(QWidget):
                 btn.setIcon(get_icon(icon_name, 15, _button_icon_color(variant, self._theme), theme=self._theme))
 
 
-class StatCard(QFrame):
-    """Minimal metric card retained for backwards compatibility."""
-
-    def __init__(
-        self,
-        title: str,
-        value: str = "0",
-        accent_color: str = "#5E6AD2",
-        subtitle: str = "",
-        parent: Optional[QWidget] = None,
-    ) -> None:
-        super().__init__(parent)
-        self.setProperty("statCard", True)
-        self.setMinimumSize(136, 76)
-        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
-
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(14, 10, 14, 10)
-        layout.setSpacing(4)
-
-        top_row = QHBoxLayout()
-        top_row.setSpacing(6)
-        self._dot = QFrame()
-        self._dot.setFixedSize(7, 7)
-        self.set_accent_color(accent_color)
-        top_row.addWidget(self._dot)
-        self._title_label = QLabel(title)
-        self._title_label.setProperty("statTitle", True)
-        top_row.addWidget(self._title_label)
-        top_row.addStretch()
-        layout.addLayout(top_row)
-
-        self._value_label = QLabel(value)
-        self._value_label.setProperty("statValue", True)
-        layout.addWidget(self._value_label)
-
-        self._sub_label = QLabel(subtitle)
-        self._sub_label.setProperty("role", "muted")
-        self._sub_label.setVisible(bool(subtitle))
-        layout.addWidget(self._sub_label)
-
-    def set_accent_color(self, accent_color: str) -> None:
-        self._dot.setStyleSheet(f"background-color: {accent_color}; border-radius: 3px; border: none;")
-
-    def set_value(self, value: str, subtitle: Optional[str] = None) -> None:
-        self._value_label.setText(value)
-        if subtitle is not None:
-            self._sub_label.setText(subtitle)
-            self._sub_label.setVisible(bool(subtitle))
-
-
 class DropZoneWidget(QFrame):
     """Zero-emoji vector drag-and-drop canvas collapsing cleanly to a 48px horizontal bar."""
 
@@ -620,6 +576,7 @@ class DropZoneWidget(QFrame):
         self._title_label = QLabel(title)
         self._title_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._title_label.setProperty("role", "section")
+        self._title_label.setMinimumWidth(0)
         self._root_layout.addWidget(self._title_label)
 
         self._sub_label = QLabel(subtitle)
