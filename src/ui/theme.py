@@ -13,6 +13,7 @@ Provides:
 
 from __future__ import annotations
 
+from functools import lru_cache
 from typing import Optional
 
 from PySide6.QtGui import QFont, QFontDatabase
@@ -342,16 +343,9 @@ def get_mono_font(
     return font
 
 
-def build_stylesheet(
-    theme: str = "light",
-    *,
-    preset: Optional[str] = None,
-    density: Optional[str] = None,
-) -> str:
-    """Build complete Qt6 QSS stylesheet for active/requested preset & density."""
-    eff_preset = _normalize_preset(preset)
-    eff_density = _normalize_density(density)
-    p = get_palette(theme, preset=eff_preset)
+@lru_cache(maxsize=8)
+def _build_stylesheet_cached(norm_theme: str, eff_preset: str, eff_density: str) -> str:
+    p = get_palette(norm_theme, preset=eff_preset)
     item_pad = "2px 8px" if eff_density == "compact" else "4px 8px"
     hdr_pad = "4px 10px" if eff_density == "compact" else "6px 10px"
     ctrl_rad = "7px" if eff_preset == "fluent" else "6px"
@@ -1115,3 +1109,17 @@ QToolTip {{
     font-size: 12px;
 }}
 """
+
+
+def build_stylesheet(
+    theme: str = "light",
+    *,
+    preset: Optional[str] = None,
+    density: Optional[str] = None,
+) -> str:
+    """Build complete Qt6 QSS stylesheet for active/requested preset & density."""
+    return _build_stylesheet_cached(
+        "dark" if theme == "dark" else "light",
+        _normalize_preset(preset),
+        _normalize_density(density),
+    )
