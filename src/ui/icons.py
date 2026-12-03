@@ -19,6 +19,7 @@ from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import (
     QBrush,
     QColor,
+    QGuiApplication,
     QIcon,
     QPainter,
     QPainterPath,
@@ -663,6 +664,76 @@ def get_brand_icon(
 ) -> QIcon:
     """Return a ``QIcon`` wrapping ``get_brand_pixmap``."""
     return QIcon(get_brand_pixmap(size=size, theme=theme, dpr=dpr))
+
+
+_SIDEBAR_PREWARM_NAMES: tuple[str, ...] = (
+    "database",
+    "upload",
+    "table",
+    "git-compare",
+    "layers",
+    "settings",
+)
+
+_TOOLBAR_PREWARM_NAMES: tuple[str, ...] = (
+    "search",
+    "refresh-cw",
+    "download",
+    "columns",
+    "copy",
+    "sparkles",
+    "more-horizontal",
+    "trash",
+    "plus",
+    "edit",
+    "play",
+    "folder-open",
+    "filter",
+    "x",
+)
+
+
+def prewarm_common_icons() -> int:
+    """Pre-render @2x pixmaps/icons for Light & Dark sidebar and primary toolbars.
+
+    Safe to call from a post-boot ``QTimer.singleShot``; returns the number of
+    entries warmed (or ``0`` if no ``QGuiApplication`` exists).
+    """
+    if QGuiApplication.instance() is None:
+        return 0
+
+    warmed = 0
+    for theme_name in ("light", "dark"):
+        p = get_palette(theme_name)
+        get_brand_pixmap(size=26, theme=theme_name, dpr=2.0)
+        warmed += 1
+
+        for name in _SIDEBAR_PREWARM_NAMES:
+            get_icon(name, 16, theme=theme_name, active_color=p["icon_active"], dpr=2.0)
+            warmed += 1
+
+        for toggle_name in ("sun", "moon"):
+            get_icon(toggle_name, 15, theme=theme_name, dpr=2.0)
+            warmed += 1
+
+        for name in _TOOLBAR_PREWARM_NAMES:
+            get_icon(name, 15, p["icon_default"], theme=theme_name, dpr=2.0)
+            warmed += 1
+
+        get_icon("search", 15, p["icon_muted"], theme=theme_name, dpr=2.0)
+        get_icon("columns", 16, p["icon_default"], theme=theme_name, dpr=2.0)
+        get_icon("more-horizontal", 16, p["icon_default"], theme=theme_name, dpr=2.0)
+        get_icon(
+            "download",
+            15,
+            p["cta_text"],
+            theme=theme_name,
+            disabled_color=p["btn_disabled_text"],
+            dpr=2.0,
+        )
+        warmed += 4
+
+    return warmed
 
 
 def clear_icon_cache() -> None:
