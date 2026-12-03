@@ -26,6 +26,7 @@ from PySide6.QtWidgets import (
     QStyleFactory,
     QStyleOption,
     QStyleOptionHeader,
+    QStyleOptionSpinBox,
     QWidget,
 )
 
@@ -108,8 +109,8 @@ class AppProxyStyle(QProxyStyle):
         if checked or indeterminate:
             if not enabled:
                 fill = QColor(p["btn_disabled_bg"])
-                border = QColor(p["btn_disabled_border"])
-                glyph_col = QColor(p["btn_disabled_text"])
+                border = QColor(p.get("ctrl_disabled_border", p["btn_disabled_border"]))
+                glyph_col = QColor(p.get("ctrl_disabled_glyph", p["btn_disabled_text"]))
             else:
                 fill = QColor(p["accent_hover"] if hovered else p["accent"])
                 border = fill
@@ -144,10 +145,10 @@ class AppProxyStyle(QProxyStyle):
         else:
             if not enabled:
                 fill = QColor(p["btn_disabled_bg"])
-                border = QColor(p["btn_disabled_border"])
+                border = QColor(p.get("ctrl_disabled_border", p["btn_disabled_border"]))
             else:
                 fill = QColor(p["bg_surface"] if is_item_view else p["bg_input"])
-                border = QColor(p["accent"] if hovered else p["border_strong"])
+                border = QColor(p["accent"] if hovered else p.get("ctrl_border", p["border_strong"]))
             painter.setPen(QPen(border, 1.25))
             painter.setBrush(QBrush(fill))
             painter.drawRoundedRect(box, 4.0, 4.0)
@@ -177,8 +178,8 @@ class AppProxyStyle(QProxyStyle):
         if checked:
             if not enabled:
                 fill = QColor(p["btn_disabled_bg"])
-                border = QColor(p["btn_disabled_border"])
-                dot = QColor(p["btn_disabled_text"])
+                border = QColor(p.get("ctrl_disabled_border", p["btn_disabled_border"]))
+                dot = QColor(p.get("ctrl_disabled_glyph", p["btn_disabled_text"]))
             else:
                 fill = QColor(p["accent_hover"] if hovered else p["accent"])
                 border = fill
@@ -194,10 +195,10 @@ class AppProxyStyle(QProxyStyle):
         else:
             if not enabled:
                 fill = QColor(p["btn_disabled_bg"])
-                border = QColor(p["btn_disabled_border"])
+                border = QColor(p.get("ctrl_disabled_border", p["btn_disabled_border"]))
             else:
                 fill = QColor(p["bg_input"])
-                border = QColor(p["accent"] if hovered else p["border_strong"])
+                border = QColor(p["accent"] if hovered else p.get("ctrl_border", p["border_strong"]))
             painter.setPen(QPen(border, 1.25))
             painter.setBrush(QBrush(fill))
             painter.drawEllipse(circle)
@@ -214,7 +215,8 @@ class AppProxyStyle(QProxyStyle):
         min_side: float = 8.0,
         stroke_width: float = 1.6,
     ) -> None:
-        side = max(min_side, min(max_side, max(rect.width(), rect.height())))
+        avail = min(rect.width(), rect.height())
+        side = min(max_side, max(min_side, avail)) if avail >= min_side else max(4.0, avail)
         target = QRectF(
             rect.center().x() - side * 0.5,
             rect.center().y() - side * 0.5,
@@ -291,7 +293,6 @@ class AppProxyStyle(QProxyStyle):
 
         if element in (pe.PE_IndicatorSpinUp, pe.PE_IndicatorSpinDown):
             if isinstance(widget, QAbstractSpinBox):
-                # Erase Fusion's default spin-button bevel cleanly inside the rounded border
                 p = self._palette()
                 enabled = bool(option.state & QStyle.StateFlag.State_Enabled)
                 hovered = bool(option.state & QStyle.StateFlag.State_MouseOver)
@@ -302,17 +303,34 @@ class AppProxyStyle(QProxyStyle):
                 else:
                     fill_col = QColor(p["bg_input"])
                 wr = widget.rect()
-                left_x = float(max(2, option.rect.left() - 7))
+                opt_sb = QStyleOptionSpinBox()
+                widget.initStyleOption(opt_sb)
+                up_rect = self.subControlRect(
+                    QStyle.ComplexControl.CC_SpinBox,
+                    opt_sb,
+                    QStyle.SubControl.SC_SpinBoxUp,
+                    widget,
+                )
+                le = widget.lineEdit()
+                le_right = float(le.geometry().right()) if le is not None else 0.0
+                left_x = max(2.0, min(float(option.rect.left() - 4), le_right))
+                if up_rect.isValid():
+                    left_x = max(left_x, float(up_rect.left()))
                 right_x = float(wr.width() - 1.0)
                 mid_y = float(wr.height()) * 0.5
                 if element == pe.PE_IndicatorSpinUp:
-                    cover = QRectF(left_x, 1.0, max(12.0, right_x - left_x), max(4.0, mid_y - 1.0))
+                    cover = QRectF(left_x, 1.0, max(10.0, right_x - left_x), max(4.0, mid_y - 1.0))
                 else:
-                    cover = QRectF(left_x, mid_y, max(12.0, right_x - left_x), max(4.0, wr.height() - mid_y - 1.0))
+                    cover = QRectF(left_x, mid_y, max(10.0, right_x - left_x), max(4.0, wr.height() - mid_y - 1.0))
                 painter.save()
-                painter.setPen(Qt.PenStyle.NoPen)
-                painter.setBrush(QBrush(fill_col))
-                painter.drawRoundedRect(cover, 4.0, 4.0)
+                clip = QPainterPath()
+                clip.addRoundedRect(
+                    QRectF(1.0, 1.0, max(2.0, wr.width() - 2.0), max(2.0, wr.height() - 2.0)),
+                    3.5,
+                    3.5,
+                )
+                painter.setClipPath(clip)
+                painter.fillRect(cover, fill_col)
                 painter.setPen(QPen(QColor(p["border_subtle"]), 1.0))
                 painter.drawLine(QPointF(left_x, cover.top() + 0.5), QPointF(left_x, cover.bottom() - 0.5))
                 if element == pe.PE_IndicatorSpinDown:
