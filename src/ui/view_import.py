@@ -18,8 +18,11 @@ from src.core.dedup import commit_preview, preview_import
 from src.core.models import DedupPreview, ParseResult, ScannedItem
 from src.core.scanner import SUPPORTED_DOCUMENT_EXTENSIONS, scan_document_file, scan_folder
 from src.ui.app_context import AppContext
-from src.ui.compare_ab_models import _COMPARE_FILE_FILTER as _IMPORT_FILE_FILTER, _repolish, fit_table_to_viewport
-from src.ui.delegates import enhance_table_view, sync_widget_craft_theme
+from src.ui.compare_ab_models import (
+    _COMPARE_FILE_FILTER as _IMPORT_FILE_FILTER, _repolish, extract_drop_paths, fit_table_to_viewport,
+    make_resize_fit_debouncer,
+)
+from src.ui.delegates import enhance_table_view
 from src.ui.icons import get_icon, render_icon_pixmap
 from src.ui.table_copy import TableCopyHelper
 from src.ui.table_header import TableHeaderManager
@@ -33,12 +36,9 @@ def _btn(
     icon_only: bool = False, tooltip: str = "", slot: Optional[Callable[..., Any]] = None,
 ) -> QPushButton:
     b = QPushButton(text)
-    if variant:
-        b.setProperty("variant", variant)
-    if compact:
-        b.setProperty("compact", True)
-    if icon_only:
-        b.setProperty("iconOnly", True)
+    for k, v in (("variant", variant), ("compact", compact), ("iconOnly", icon_only)):
+        if v:
+            b.setProperty(k, v)
     if tooltip:
         b.setToolTip(tooltip)
     b.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -73,6 +73,8 @@ class ImportView(QWidget):
 
         self._header_managers: list[TableHeaderManager] = []
         self._copy_helpers: dict[QTableView, TableCopyHelper] = {}
+        self.setAcceptDrops(True)
+        self._resize_fit_timer = make_resize_fit_debouncer(self, self._fit_active_table_to_viewport)
 
         self._setup_ui()
         self._apply_view_state(empty=True)
@@ -80,10 +82,13 @@ class ImportView(QWidget):
 
         if hasattr(self.ctx, "db_about_to_switch"):
             self.ctx.db_about_to_switch.connect(self.cancel_active_workers)
-        self.ctx.db_switched.connect(self._on_db_switched)
-        self.ctx.settings_changed.connect(self._sync_settings)
-        self.ctx.theme_changed.connect(self.apply_theme)
-        self.ctx.table_layouts_reset.connect(self._schedule_column_fit)
+        for sig, slot in (
+            (self.ctx.db_switched, self._on_db_switched),
+            (self.ctx.settings_changed, self._sync_settings),
+            (self.ctx.theme_changed, self.apply_theme),
+            (self.ctx.table_layouts_reset, self._schedule_column_fit),
+        ):
+            sig.connect(slot)
 
     def _setup_ui(self) -> None:
         theme = self.ctx.config.theme
@@ -114,12 +119,10 @@ class ImportView(QWidget):
         body_layout.addWidget(self._empty_top_spacer, 1)
 
         self._drop_zone = DropZoneWidget(
-            title="拖入文件或文件夹",
-            subtitle="",
-            allow_dirs=True, allowed_exts=set(SUPPORTED_DOCUMENT_EXTENSIONS), icon_name="upload", theme=theme,
+            title="拖入文件或文件夹", subtitle="", allow_dirs=True,
+            allowed_exts=set(SUPPORTED_DOCUMENT_EXTENSIONS), icon_name="upload", theme=theme,
         )
         self._drop_zone.paths_dropped.connect(self._on_paths_added)
-
         self._btn_files = _btn("选择文件", variant="primary", slot=self._pick_files)
         self._btn_folder = _btn("扫描文件夹", slot=self._pick_folder)
         self._btn_rescan = _btn("重新扫描", compact=True, slot=self._start_scan_worker)
@@ -165,11 +168,10 @@ class ImportView(QWidget):
         pl.addWidget(self._progress_status, 1)
         self._progress_bar = QProgressBar()
         self._progress_bar.setFixedSize(220, 10)
-        self._progress_bar.setVisible(False)
-        pl.addWidget(self._progress_bar)
         self._btn_cancel = _btn("取消", variant="ghost", compact=True, slot=self._cancel_worker)
-        self._btn_cancel.setVisible(False)
-        pl.addWidget(self._btn_cancel)
+        for w in (self._progress_bar, self._btn_cancel):
+            w.setVisible(False)
+            pl.addWidget(w)
         ws_layout.addWidget(self._progress_strip)
 
         self._tabs = QTabWidget()
@@ -188,9 +190,9 @@ class ImportView(QWidget):
         hr.setSpacing(6)
         self._unrec_hint_icon = QLabel()
         self._unrec_hint_icon.setFixedSize(16, 16)
-        hr.addWidget(self._unrec_hint_icon, 0, Qt.AlignmentFlag.AlignVCenter)
         hl = QLabel("双击第一列可手动修正编码")
         hl.setProperty("role", "subtitle")
+        hr.addWidget(self._unrec_hint_icon, 0, Qt.AlignmentFlag.AlignVCenter)
         hr.addWidget(hl, 1)
         ul.addLayout(hr)
         ul.addWidget(self._table_unrec, 1)
@@ -205,17 +207,15 @@ class ImportView(QWidget):
         ab.setSpacing(10)
         self._summary_label = QLabel("")
         self._summary_label.setProperty("role", "subtitle")
-        ab.addWidget(self._summary_label, 1)
         self._fixed_count_label = QLabel("")
         self._fixed_count_label.setProperty("badge", "accent")
         self._fixed_count_label.setVisible(False)
-        ab.addWidget(self._fixed_count_label)
         self._btn_commit_all = _btn("全部入库", variant="outline", slot=lambda: self._commit(True))
-        self._btn_commit_all.setEnabled(False)
-        ab.addWidget(self._btn_commit_all)
         self._btn_commit_new = _btn("仅入库新增", variant="primary", slot=lambda: self._commit(False))
-        self._btn_commit_new.setEnabled(False)
-        ab.addWidget(self._btn_commit_new)
+        for b in (self._btn_commit_all, self._btn_commit_new):
+            b.setEnabled(False)
+        for w, st in ((self._summary_label, 1), (self._fixed_count_label, 0), (self._btn_commit_all, 0), (self._btn_commit_new, 0)):
+            ab.addWidget(w, st)
         ws_layout.addLayout(ab)
         body_layout.addWidget(self._workspace_widget, 1)
         root.addWidget(body, 1)
@@ -263,16 +263,14 @@ class ImportView(QWidget):
             self._drop_zone.set_compact(False)
             self._btn_files.setText("选择文件")
             self._btn_files.setProperty("variant", "primary")
-            self._btn_files.setProperty("compact", False)
-            self._btn_folder.setProperty("compact", False)
             self._header.set_subtitle("")
         else:
             self._drop_zone.set_compact(True, summary_text=self._build_compact_queue_text())
             self._btn_files.setText("添加文件")
             self._btn_files.setProperty("variant", "")
-            self._btn_files.setProperty("compact", True)
-            self._btn_folder.setProperty("compact", True)
             self._drop_zone.setToolTip("\n".join(self._queued_paths))
+        self._btn_files.setProperty("compact", not empty)
+        self._btn_folder.setProperty("compact", not empty)
         _repolish(self._btn_files)
         _repolish(self._btn_folder)
         self._refresh_icons(self.ctx.config.theme)
@@ -295,7 +293,25 @@ class ImportView(QWidget):
     def resizeEvent(self, event: Any) -> None:
         super().resizeEvent(event)
         if not self._is_empty_state:
-            self._fit_active_table_to_viewport()
+            self._resize_fit_timer.start()
+
+    def _drop_paths_if_idle(self, event: Any) -> list[str]:
+        if self._is_busy():
+            return []
+        return extract_drop_paths(event, allowed_exts=SUPPORTED_DOCUMENT_EXTENSIONS, allow_dirs=True)
+
+    def dragEnterEvent(self, event: Any) -> None:
+        event.acceptProposedAction() if self._drop_paths_if_idle(event) else event.ignore()
+
+    def dragMoveEvent(self, event: Any) -> None:
+        event.acceptProposedAction() if self._drop_paths_if_idle(event) else event.ignore()
+
+    def dropEvent(self, event: Any) -> None:
+        if (paths := self._drop_paths_if_idle(event)):
+            event.acceptProposedAction()
+            self._on_paths_added(paths)
+        else:
+            event.ignore()
 
     def _build_compact_queue_text(self) -> str:
         count = len(self._queued_paths)
@@ -314,6 +330,7 @@ class ImportView(QWidget):
         self._set_busy(False)
 
     def shutdown(self) -> None:
+        self._resize_fit_timer.stop()
         self.cancel_active_workers()
         for mgr in self._header_managers:
             mgr.flush()
@@ -369,7 +386,6 @@ class ImportView(QWidget):
             m.set_theme(theme)
         self._drop_zone.apply_theme(theme)
         self._refresh_icons(theme)
-        sync_widget_craft_theme(self, theme)
 
     def _sync_settings(self) -> None:
         self._chk_ignore_companion.blockSignals(True)
@@ -389,10 +405,13 @@ class ImportView(QWidget):
     def _on_db_switched(self, _db_path: str) -> None:
         if self._is_worker_running(self._worker):
             self._cancel_worker(silent=True)
+        self._clear_undo_batch()
+        self._invalidate_preview("数据库已切换，请重新扫描" if self._queued_paths else "")
+
+    def _clear_undo_batch(self) -> None:
         self._last_batch_id = None
         self._last_batch_count = 0
         self._btn_undo_batch.setVisible(False)
-        self._invalidate_preview("数据库已切换，请重新扫描" if self._queued_paths else "")
 
     def _invalidate_preview(self, reason: str = "") -> None:
         self._current_preview = None
@@ -414,6 +433,9 @@ class ImportView(QWidget):
             return bool(worker is not None and worker.isRunning())
         except RuntimeError:
             return False
+
+    def _is_busy(self) -> bool:
+        return self._is_worker_running(self._worker) or self._is_worker_running(self._commit_worker)
 
     def _set_busy(self, busy: bool, cancellable: bool = False) -> None:
         self._progress_strip.setVisible(busy)
@@ -465,7 +487,7 @@ class ImportView(QWidget):
             self._on_paths_added([folder])
 
     def _on_paths_added(self, paths: list[str]) -> None:
-        if self._is_worker_running(self._worker) or self._is_worker_running(self._commit_worker):
+        if self._is_busy():
             self.ctx.notify("后台任务运行中，请稍候或先取消当前扫描", "warning")
             return
         seen = {os.path.normcase(os.path.normpath(p)) for p in self._queued_paths}
@@ -488,7 +510,7 @@ class ImportView(QWidget):
     def _start_scan_worker(self) -> None:
         if not self._queued_paths:
             return
-        if self._is_worker_running(self._worker) or self._is_worker_running(self._commit_worker):
+        if self._is_busy():
             self.ctx.notify("正在处理中，请稍候或先取消当前任务", "warning")
             return
         if self._is_empty_state:
@@ -546,11 +568,14 @@ class ImportView(QWidget):
 
         w = WorkerThread(_task, parent=self)
         wbox[0] = self._worker = w
-        w.progress.connect(lambda c, t, m, g=gen: self._on_scan_progress(g, c, t, m))
-        w.succeeded.connect(lambda prev, g=gen, dbp=expected_db: self._on_scan_finished(g, prev, dbp))
-        w.failed.connect(lambda detail, g=gen: self._on_scan_failed(g, detail))
-        w.cancelled.connect(lambda g=gen: self._on_scan_cancelled(g))
-        w.finished.connect(lambda wk=w, g=gen: self._on_scan_thread_finished(wk, g))
+        for sig, slot in (
+            (w.progress, lambda c, t, m, g=gen: self._on_scan_progress(g, c, t, m)),
+            (w.succeeded, lambda prev, g=gen, dbp=expected_db: self._on_scan_finished(g, prev, dbp)),
+            (w.failed, lambda detail, g=gen: self._on_scan_failed(g, detail)),
+            (w.cancelled, lambda g=gen: self._on_scan_cancelled(g)),
+            (w.finished, lambda wk=w, g=gen: self._on_scan_thread_finished(wk, g)),
+        ):
+            sig.connect(slot)
         w.start()
 
     def _cancel_worker(self, silent: bool = False) -> None:
@@ -657,7 +682,7 @@ class ImportView(QWidget):
         return self._chk_include_multipart.isChecked() if self.ctx.config.show_advanced_fields else True
 
     def _refresh_commit_buttons(self) -> None:
-        if not self._current_preview or self._is_worker_running(self._worker) or self._is_worker_running(self._commit_worker):
+        if not self._current_preview or self._is_busy():
             self._btn_commit_new.setEnabled(False)
             self._btn_commit_all.setEnabled(False)
             if not self._current_preview:
@@ -714,14 +739,13 @@ class ImportView(QWidget):
     def _commit(self, include_duplicates: bool) -> None:
         if not self._current_preview:
             return
-        if self._is_worker_running(self._worker) or self._is_worker_running(self._commit_worker):
+        if self._is_busy():
             self.ctx.notify("后台任务执行中", "warning")
             return
         if self._preview_db_path and self._preview_db_path != str(self.ctx.db.db_path):
             self._invalidate_preview("数据库已切换，请重新扫描")
             self.ctx.notify("数据库已切换，请重新扫描", "warning")
             return
-
         preview, include_mp, fixed = self._current_preview, self._include_multiparts_enabled(), self._manually_fixed_items()
         if not include_duplicates and fixed:
             try:
@@ -731,18 +755,15 @@ class ImportView(QWidget):
                 return
             if skipped:
                 dlg = ScrollableDetailDialog(
-                    title="包含重复编码",
-                    summary=f"{len(skipped)} 条已存在，点击跳过并入库其余 {len(clean)} 条：",
+                    title="包含重复编码", summary=f"{len(skipped)} 条已存在，点击跳过并入库其余 {len(clean)} 条：",
                     detail_text="\n".join(skipped), confirm_mode=True, confirm_label="跳过重复并入库", danger=False, parent=self,
                 )
                 if dlg.exec() != ScrollableDetailDialog.DialogCode.Accepted:
                     return
                 fixed = clean
-
         names = [Path(p).name for p in self._queued_paths]
         source_label = ", ".join(names[:3]) + (" 等" if len(names) > 3 else "")
-        source_type = self._infer_source_type(self._queued_paths)
-        expected_db = str(self.ctx.db.db_path)
+        source_type, expected_db = self._infer_source_type(self._queued_paths), str(self.ctx.db.db_path)
         self._progress_bar.setRange(0, 0)
         self._set_busy(True, cancellable=False)
         self._progress_status.setText("正在写入数据库...")
@@ -750,53 +771,46 @@ class ImportView(QWidget):
 
         def _task() -> tuple[int, Optional[int]]:
             saved, batch = commit_preview(
-                preview, self.ctx.db, include_multiparts=include_mp,
-                include_db_duplicates=include_duplicates, include_batch_duplicates=include_duplicates,
-                extra_items=fixed, source_name=source_label or "批量导入", source_type=source_type,
+                preview, self.ctx.db, include_multiparts=include_mp, include_db_duplicates=include_duplicates,
+                include_batch_duplicates=include_duplicates, extra_items=fixed, source_name=source_label or "批量导入", source_type=source_type,
             )
             return len(saved), batch.id
 
         w = WorkerThread(_task, parent=self)
         self._commit_worker = w
-        w.succeeded.connect(lambda res, dbp=expected_db: self._on_commit_succeeded(res, dbp))
-        w.failed.connect(self._on_commit_failed)
-        w.finished.connect(lambda wk=w: self._on_commit_finished(wk))
+        for sig, slot in (
+            (w.succeeded, lambda res, dbp=expected_db: self._on_commit_succeeded(res, dbp)),
+            (w.failed, self._on_commit_failed), (w.finished, lambda wk=w: self._on_commit_finished(wk)),
+        ):
+            sig.connect(slot)
         w.start()
 
     def _on_commit_succeeded(self, result: Any, expected_db: str) -> None:
         self._set_busy(False)
         saved_count, batch_id = result if isinstance(result, tuple) else (int(result), None)
         if str(self.ctx.db.db_path) != expected_db:
-            self._last_batch_id = None
-            self._last_batch_count = 0
-            self._btn_undo_batch.setVisible(False)
+            self._clear_undo_batch()
             self._clear_all()
             return
         if saved_count > 0 and batch_id is not None:
-            self._last_batch_id = int(batch_id)
-            self._last_batch_count = int(saved_count)
+            self._last_batch_id, self._last_batch_count = int(batch_id), int(saved_count)
             self._btn_undo_batch.setVisible(True)
             self._btn_undo_batch.setEnabled(True)
         else:
-            self._last_batch_id = None
-            self._last_batch_count = 0
-            self._btn_undo_batch.setVisible(False)
+            self._clear_undo_batch()
         self.ctx.notify(f"成功入库 {saved_count:,} 条记录", "success")
         self._clear_all()
         self.ctx.data_changed.emit()
 
     def _undo_last_batch(self) -> None:
-        if self._last_batch_id is None or self._is_worker_running(self._worker) or self._is_worker_running(self._commit_worker):
+        if self._last_batch_id is None or self._is_busy():
             return
-        batch_id = self._last_batch_id
         try:
-            deleted = self.ctx.undo_batch(batch_id)
+            deleted = self.ctx.undo_batch(self._last_batch_id)
         except Exception as exc:
             ScrollableDetailDialog("撤销失败", "撤销本次入库时发生错误：", str(exc), parent=self).exec()
             return
-        self._last_batch_id = None
-        self._last_batch_count = 0
-        self._btn_undo_batch.setVisible(False)
+        self._clear_undo_batch()
         self.ctx.notify(f"已撤销本次入库（移除 {deleted:,} 条）", "info")
 
     def _on_commit_failed(self, detail: str) -> None:
