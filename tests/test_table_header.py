@@ -19,7 +19,8 @@ from pathlib import Path
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import pytest
-from PySide6.QtCore import QAbstractTableModel, QItemSelectionModel, QModelIndex, Qt
+from PySide6.QtCore import QAbstractTableModel, QEvent, QItemSelectionModel, QModelIndex, QPointF, Qt, QTimer
+from PySide6.QtGui import QMouseEvent
 from PySide6.QtWidgets import QApplication, QMenu, QTableView
 
 from src.core.config import AppConfig, ConfigManager, TableLayoutState
@@ -700,3 +701,156 @@ def test_checklist_model_keeps_clean_filenames_and_optional_tag_col6(qapp: QAppl
     badge = model.data(model.index(0, 1), ROLE_BADGE)
     assert badge is not None and badge[0] == "已包含" and badge[1] == "success"
     assert "✅" not in str(model.data(model.index(0, 1)))
+
+
+def test_header_click_nonsortable_column_does_not_sort(isolated_ctx: AppContext) -> None:
+    specs = _default_specs()
+    tv, model = _make_table(specs)
+    try:
+        mgr = TableHeaderManager.attach(tv, "click_guard", specs, isolated_ctx)
+        tv.show()
+        QApplication.processEvents()
+        hdr = tv.horizontalHeader()
+        vp = hdr.viewport()
+        model.sort_calls.clear()
+
+        # Click non-sortable col 0 -> must NOT call model.sort(0, ...)
+        pt0 = QPointF(hdr.sectionViewportPosition(0) + hdr.sectionSize(0) / 2, hdr.height() / 2)
+        for ev_t, btn, btns in (
+            (QEvent.Type.MouseButtonPress, Qt.MouseButton.LeftButton, Qt.MouseButton.LeftButton),
+            (QEvent.Type.MouseButtonRelease, Qt.MouseButton.LeftButton, Qt.MouseButton.NoButton),
+        ):
+            QApplication.sendEvent(
+                vp,
+                QMouseEvent(ev_t, pt0, vp.mapToGlobal(pt0), btn, btns, Qt.KeyboardModifier.NoModifier),
+            )
+        QApplication.processEvents()
+        assert model.sort_calls == []
+        assert mgr.current_sort()[0] == -1
+        assert hdr.sortIndicatorSection() == -1
+
+        # Click sortable col 1 -> sorts normally
+        pt1 = QPointF(hdr.sectionViewportPosition(1) + hdr.sectionSize(1) / 2, hdr.height() / 2)
+        for ev_t, btn, btns in (
+            (QEvent.Type.MouseButtonPress, Qt.MouseButton.LeftButton, Qt.MouseButton.LeftButton),
+            (QEvent.Type.MouseButtonRelease, Qt.MouseButton.LeftButton, Qt.MouseButton.NoButton),
+        ):
+            QApplication.sendEvent(
+                vp,
+                QMouseEvent(ev_t, pt1, vp.mapToGlobal(pt1), btn, btns, Qt.KeyboardModifier.NoModifier),
+            )
+        QApplication.processEvents()
+        assert len(model.sort_calls) == 1
+        assert model.sort_calls[0][0] == 1
+        assert mgr.current_sort()[0] == 1
+    finally:
+        tv.close()
+        tv.deleteLater()
+        QApplication.processEvents()
+
+
+def test_dynamic_same_schema_resets_sort_hidden_and_autofits(isolated_ctx: AppContext) -> None:
+    model = DynamicTableModel(theme="light")
+    model.set_data(["A", "B", "C"], [["1", "short", "x"], ["2", "tiny", "y"]])
+    tv = QTableView()
+    tv.resize(800, 320)
+    tv.setModel(model)
+    try:
+        mgr = TableHeaderManager.attach_dynamic(tv, isolated_ctx, dataset_key="t1")
+        hdr = tv.horizontalHeader()
+        assert mgr.set_column_visible(0, False) is True
+        tv.sortByColumn(1, Qt.SortOrder.DescendingOrder)
+        assert mgr.current_sort() == (1, Qt.SortOrder.DescendingOrder)
+        w1_before = hdr.sectionSize(1)
+
+        # Switch to T3 with IDENTICAL headers ("A", "B", "C") and much wider col 1 text
+        model.set_data(
+            ["A", "B", "C"],
+            [["10", "much_wider_dynamic_column_payload_value_12345", "z"]],
+        )
+        mgr.sync_dynamic_columns(auto_fit=True, dataset_key="t3")
+        assert mgr.current_sort()[0] == -1
+        assert hdr.sortIndicatorSection() == -1
+        assert hdr.isSectionHidden(0) is False
+        assert hdr.sectionSize(1) > w1_before
+
+        # User-customized width on same dataset_key is preserved across sync
+        tv.setColumnWidth(1, 275)
+        mgr.sync_dynamic_columns(auto_fit=True, dataset_key="t3")
+        assert hdr.sectionSize(1) == 275
+    finally:
+        tv.deleteLater()
+        QApplication.processEvents()
+
+
+def test_header_menu_cleanup_hidden_sort_guard_and_o_sel_copy_buttons(
+    isolated_ctx: AppContext,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    specs = [
+        ColumnSpec("a", "A&B", default_width=120, default_visible=True, sortable=True),
+        ColumnSpec("b", "HiddenCol", default_width=120, default_visible=False, sortable=True),
+    ]
+    isolated_ctx.config_manager.set_table_layout(
+        "hidden_sort_tbl",
+        TableLayoutState(
+            visible_cols=["a"],
+            column_order=["a", "b"],
+            sort_col="b",
+            sort_desc=True,
+            known_cols=["a", "b"],
+        ),
+    )
+    rows = [[f"COD-{i:04d}", f"val_{i}"] for i in range(60)]
+    tv, model = _make_table(specs, rows=rows, copy_col=0)
+    try:
+        mgr = TableHeaderManager.attach(tv, "hidden_sort_tbl", specs, isolated_ctx)
+        # Hidden column "b" must NOT be restored as active sort
+        assert mgr.current_sort()[0] == -1
+
+        menu = mgr.build_column_menu()
+        assert any(a.text() == "A&&B" for a in menu.actions())
+        menu.deleteLater()
+
+        def _close_popup() -> None:
+            popup = QApplication.activePopupWidget()
+            if popup is not None:
+                assert popup.testAttribute(Qt.WidgetAttribute.WA_DeleteOnClose) is True
+                popup.close()
+            for child_menu in tv.findChildren(QMenu):
+                child_menu.close()
+
+        QTimer.singleShot(15, _close_popup)
+        mgr.open_column_menu(tv.mapToGlobal(tv.rect().center()))
+        QApplication.processEvents()
+        assert tv.findChildren(QMenu) == []
+
+        # TableCopyHelper.update_split_buttons() is O(selected rows) when selection is active
+        helper = TableCopyHelper(tv, isolated_ctx, header_manager=mgr, code_column=0)
+        btn = helper.create_copy_split_button()
+        assert "60" in btn.text()
+
+        calls: list[int] = []
+        orig_extract = helper.extract_code
+
+        def _counting_extract(row: int) -> str:
+            calls.append(row)
+            return orig_extract(row)
+
+        monkeypatch.setattr(helper, "extract_code", _counting_extract)
+        tv.selectionModel().select(
+            model.index(2, 0),
+            QItemSelectionModel.SelectionFlag.Select | QItemSelectionModel.SelectionFlag.Rows,
+        )
+        QApplication.processEvents()
+        assert calls == [2]
+        assert "1" in btn.text()
+
+        # Reconnects cleanly on setModel()
+        m2 = _SampleTableModel(["A&B", "HiddenCol"], [["NEW-001", "x"]], copy_col=0)
+        tv.setModel(m2)
+        helper.update_split_buttons()
+        assert "1" in btn.text()
+    finally:
+        tv.deleteLater()
+        QApplication.processEvents()
