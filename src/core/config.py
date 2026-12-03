@@ -35,6 +35,16 @@ _VALID_DEDUP_STRATEGIES = {
 }
 _TABLE_COL_MIN_WIDTH = 36
 _TABLE_COL_MAX_WIDTH = 1600
+_DB_FILE_SUFFIXES = (".sqlite3", ".sqlite", ".db")
+_WINDOWS_RESERVED_NAMES = {
+    "CON",
+    "PRN",
+    "AUX",
+    "NUL",
+    *(f"COM{i}" for i in range(1, 10)),
+    *(f"LPT{i}" for i in range(1, 10)),
+}
+_INVALID_DB_FILENAME_CHARS = frozenset('<>:"/\\|?*')
 _PORTABLE_PATH_FIELDS = (
     "current_db_path",
     "custom_rules_path",
@@ -310,6 +320,8 @@ class AppConfig:
     default_export_dir: str = ""
     window_geometry: WindowGeometry = field(default_factory=WindowGeometry)
     table_layouts: Dict[str, TableLayoutState] = field(default_factory=dict)
+    db_display_names: Dict[str, str] = field(default_factory=dict)
+    splitter_states: Dict[str, List[int]] = field(default_factory=dict)
     duplicates_view_mode: str = "flat"
     show_advanced_fields: bool = False
 
@@ -380,6 +392,40 @@ class AppConfig:
                 if tid:
                     table_layouts[tid] = TableLayoutState.from_dict(raw_state)
 
+        raw_display_names = data.get("db_display_names")
+        db_display_names: Dict[str, str] = {}
+        if isinstance(raw_display_names, dict):
+            for raw_path, raw_alias in raw_display_names.items():
+                if not isinstance(raw_path, str) or not isinstance(raw_alias, str):
+                    continue
+                p_key = raw_path.strip()
+                alias = raw_alias.strip()[:120]
+                if p_key and alias:
+                    db_display_names[p_key] = alias
+
+        raw_splitters = data.get("splitter_states")
+        splitter_states: Dict[str, List[int]] = {}
+        if isinstance(raw_splitters, dict):
+            for raw_skey, raw_sizes in raw_splitters.items():
+                if not isinstance(raw_skey, str) or not isinstance(raw_sizes, list):
+                    continue
+                skey = raw_skey.strip()
+                if not skey:
+                    continue
+                parsed_sizes: List[int] = []
+                for item in raw_sizes[:16]:
+                    if item is None or isinstance(item, bool):
+                        continue
+                    if isinstance(item, float) and not math.isfinite(item):
+                        continue
+                    try:
+                        val = int(item)
+                    except (TypeError, ValueError, OverflowError):
+                        continue
+                    parsed_sizes.append(max(0, min(20000, val)))
+                if len(parsed_sizes) >= 2:
+                    splitter_states[skey] = parsed_sizes
+
         raw_dup_mode = _safe_str(data.get("duplicates_view_mode"), "flat").lower()
         dup_mode = (
             raw_dup_mode if raw_dup_mode in _VALID_DUPLICATES_VIEW_MODES else "flat"
@@ -402,6 +448,8 @@ class AppConfig:
             default_export_dir=_safe_str(data.get("default_export_dir"), ""),
             window_geometry=WindowGeometry.from_dict(data.get("window_geometry")),
             table_layouts=table_layouts,
+            db_display_names=db_display_names,
+            splitter_states=splitter_states,
             duplicates_view_mode=dup_mode,
             show_advanced_fields=_safe_bool(data.get("show_advanced_fields"), False),
         )
@@ -451,8 +499,8 @@ class ConfigManager:
     def _resolve_stored_path(self, raw_path: str) -> str:
         """Resolve a stored path (converting relative paths against ``self._data_dir``)."""
         cleaned = str(raw_path or "").strip()
-        if not cleaned:
-            return ""
+        if not cleaned or cleaned == ":memory:":
+            return cleaned
         p = Path(cleaned)
         if not p.is_absolute():
             return str((self._data_dir / p).resolve())
@@ -461,7 +509,7 @@ class ConfigManager:
     def _to_portable_path(self, raw_path: str) -> str:
         """Convert paths inside ``self._data_dir`` to POSIX relative paths in portable mode."""
         cleaned = str(raw_path or "").strip()
-        if not cleaned or not self.is_portable():
+        if not cleaned or cleaned == ":memory:" or not self.is_portable():
             return cleaned
         try:
             resolved = Path(cleaned).resolve()
@@ -485,6 +533,20 @@ class ConfigManager:
                     seen.add(norm)
                     resolved_recent.append(rp)
             cfg.recent_db_paths = resolved_recent[: cfg.max_recent_dbs]
+        if cfg.db_display_names:
+            resolved_names: Dict[str, str] = {}
+            norm_to_key: Dict[str, str] = {}
+            for raw_key, alias in cfg.db_display_names.items():
+                rk = self._normalize_db_key(self._resolve_stored_path(raw_key))
+                cleaned_alias = str(alias or "").strip()
+                if not rk or rk == ":memory:" or not cleaned_alias:
+                    continue
+                norm = os.path.normcase(rk)
+                if norm in norm_to_key:
+                    resolved_names.pop(norm_to_key[norm], None)
+                norm_to_key[norm] = rk
+                resolved_names[rk] = cleaned_alias
+            cfg.db_display_names = resolved_names
         return cfg
 
     def _apply_default_paths(self, cfg: AppConfig) -> AppConfig:
@@ -543,6 +605,11 @@ class ConfigManager:
                 data["recent_db_paths"] = [
                     self._to_portable_path(str(p)) for p in data["recent_db_paths"]
                 ]
+            if isinstance(data.get("db_display_names"), dict):
+                data["db_display_names"] = {
+                    self._to_portable_path(str(k)): v
+                    for k, v in data["db_display_names"].items()
+                }
 
         payload = json.dumps(data, ensure_ascii=False, indent=2)
         tmp_path: Optional[Path] = None
@@ -668,6 +735,188 @@ class ConfigManager:
             self.config.table_layouts.pop(table_id, None)
         if save:
             self.save()
+
+    @staticmethod
+    def _normalize_db_key(path: str | Path) -> str:
+        raw = str(path or "").strip()
+        if not raw or raw == ":memory:":
+            return raw
+        try:
+            return str(Path(raw).expanduser().resolve())
+        except OSError:
+            return raw
+
+    @staticmethod
+    def _strip_single_db_suffix(name: str) -> str:
+        cleaned = str(name or "").strip()
+        low = cleaned.lower()
+        for ext in _DB_FILE_SUFFIXES:
+            if low.endswith(ext):
+                return cleaned[: -len(ext)]
+        return cleaned
+
+    def get_managed_db_dir(self) -> Path:
+        """Return the managed databases directory (``<data_dir>/databases``)."""
+        return (self._data_dir / "databases").resolve()
+
+    def is_managed_db_path(self, path: str | Path) -> bool:
+        """Return True if ``path`` resides directly inside ``get_managed_db_dir()``."""
+        raw = str(path or "").strip()
+        if not raw or raw == ":memory:" or raw.startswith(("\\\\", "//")):
+            return False
+        try:
+            resolved = Path(raw).expanduser().resolve()
+        except OSError:
+            return False
+        if str(resolved).startswith(("\\\\", "//")):
+            return False
+        return os.path.normcase(str(resolved.parent)) == os.path.normcase(
+            str(self.get_managed_db_dir())
+        )
+
+    def get_db_display_name(self, path: str | Path) -> str:
+        """Return the human-facing display name for a database path."""
+        raw = str(path or "").strip()
+        if not raw:
+            return ""
+        if raw == ":memory:":
+            return "内存数据库"
+        resolved = self._normalize_db_key(raw)
+        target_norm = os.path.normcase(resolved)
+        for stored_key, alias in self.config.db_display_names.items():
+            if os.path.normcase(self._normalize_db_key(stored_key)) == target_norm:
+                cleaned = str(alias or "").strip()
+                if cleaned:
+                    return cleaned
+        p = Path(resolved)
+        if p.name.lower() == "default.db":
+            return "默认总库"
+        if p.suffix.lower() in _DB_FILE_SUFFIXES and p.stem:
+            return p.stem
+        return p.name or raw
+
+    def set_db_display_name(self, path: str | Path, name: Optional[str]) -> None:
+        """Set or clear a custom display alias for ``path`` using normcase matching."""
+        resolved = self._normalize_db_key(path)
+        if not resolved or resolved == ":memory:":
+            return
+        target_norm = os.path.normcase(resolved)
+        to_remove = [
+            k
+            for k in self.config.db_display_names
+            if os.path.normcase(self._normalize_db_key(k)) == target_norm
+        ]
+        for k in to_remove:
+            self.config.db_display_names.pop(k, None)
+        cleaned = str(name or "").strip()
+        if cleaned:
+            self.config.db_display_names[resolved] = cleaned[:120]
+
+    def update_db_path_references(
+        self,
+        old_path: str | Path,
+        new_path: str | Path,
+        new_display_name: Optional[str] = None,
+    ) -> None:
+        """Update ``current_db_path``, ``recent_db_paths`` (preserving order), and aliases."""
+        old_res = self._normalize_db_key(old_path)
+        new_res = self._normalize_db_key(new_path)
+        if not old_res or not new_res:
+            return
+        old_norm = os.path.normcase(old_res)
+
+        if self.config.current_db_path:
+            cur_norm = os.path.normcase(self._normalize_db_key(self.config.current_db_path))
+            if cur_norm == old_norm:
+                self.config.current_db_path = new_res
+
+        updated_recent: List[str] = []
+        seen_norms: set[str] = set()
+        for item in self.config.recent_db_paths:
+            item_norm = os.path.normcase(self._normalize_db_key(item))
+            candidate = new_res if item_norm == old_norm else item
+            cand_norm = os.path.normcase(self._normalize_db_key(candidate))
+            if cand_norm not in seen_norms:
+                seen_norms.add(cand_norm)
+                updated_recent.append(candidate)
+        self.config.recent_db_paths = updated_recent[: self.config.max_recent_dbs]
+
+        # Extract and clear any existing alias for old_path (and stale target alias)
+        old_alias: Optional[str] = None
+        for k in list(self.config.db_display_names.keys()):
+            if os.path.normcase(self._normalize_db_key(k)) == old_norm:
+                val = self.config.db_display_names.pop(k, "").strip()
+                if val:
+                    old_alias = val
+
+        if new_display_name is None:
+            if old_alias:
+                self.set_db_display_name(new_res, old_alias)
+        else:
+            self.set_db_display_name(new_res, new_display_name)
+
+    @classmethod
+    def sanitize_db_filename(cls, name: str) -> str:
+        """Derive a Windows-safe database filename stem from user input."""
+        stem = cls._strip_single_db_suffix(name)
+        cleaned = "".join(
+            "_" if (ord(ch) < 32 or ch in _INVALID_DB_FILENAME_CHARS) else ch
+            for ch in stem
+        )
+        cleaned = cleaned.strip().rstrip(". ")
+        if not cleaned or cleaned in (".", ".."):
+            return ""
+        if cleaned.split(".", 1)[0].rstrip(" ").upper() in _WINDOWS_RESERVED_NAMES:
+            cleaned = f"db_{cleaned}"
+        return cleaned[:120].rstrip(". ")
+
+    @classmethod
+    def validate_db_filename(cls, name: str) -> tuple[bool, str]:
+        """Validate a user-supplied database name for Windows-safe filename creation."""
+        raw = str(name or "").strip()
+        if not raw:
+            return False, "名称不能为空"
+        stem = cls._strip_single_db_suffix(raw)
+        if not stem:
+            return False, "名称不能为空"
+        if stem in (".", "..") or stem.endswith((".", " ")):
+            return False, "名称不能以句点或空格结尾"
+        if len(stem) > 120:
+            return False, "名称长度不能超过 120 个字符"
+        if any(ord(ch) < 32 or ch in _INVALID_DB_FILENAME_CHARS for ch in stem):
+            return False, '名称不能包含 <>:"/\\|?* 或控制字符'
+        if stem.split(".", 1)[0].rstrip(" ").upper() in _WINDOWS_RESERVED_NAMES:
+            return False, "名称不能使用系统保留名称"
+        return True, ""
+
+    def get_splitter_sizes(self, key: str) -> Optional[List[int]]:
+        """Return persisted splitter sizes for ``key``, if available."""
+        skey = (key or "").strip()
+        if not skey:
+            return None
+        sizes = self.config.splitter_states.get(skey)
+        return list(sizes) if sizes and len(sizes) >= 2 else None
+
+    def set_splitter_sizes(self, key: str, sizes: Sequence[int]) -> None:
+        """Persist clamped splitter pane sizes for ``key`` in memory."""
+        skey = (key or "").strip()
+        if not skey:
+            return
+        cleaned: List[int] = []
+        for item in list(sizes)[:16]:
+            if item is None or isinstance(item, bool):
+                continue
+            if isinstance(item, float) and not math.isfinite(item):
+                continue
+            try:
+                val = int(item)
+            except (TypeError, ValueError, OverflowError):
+                continue
+            cleaned.append(max(0, min(20000, val)))
+        if len(cleaned) >= 2:
+            self.config.splitter_states[skey] = cleaned
+        else:
+            self.config.splitter_states.pop(skey, None)
 
     def reset_to_defaults(self) -> AppConfig:
         """Reset settings to factory defaults while keeping data_dir paths."""
