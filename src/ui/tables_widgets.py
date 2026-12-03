@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import inspect
 from pathlib import Path
-from typing import Any, Optional, Sequence
+from typing import Any, Callable, Optional, Sequence
 
 from PySide6.QtCore import QPoint, QRectF, QSize, Qt, Signal
 from PySide6.QtGui import (
@@ -28,6 +29,7 @@ from PySide6.QtWidgets import (
     QApplication,
     QFileDialog,
     QFrame,
+    QGridLayout,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -68,9 +70,9 @@ __all__ = [
     "TablesPreviewAndExportMixin",
     "_BadgeIconCache",
     "_ColumnManagerDialog",
-    "_CompactMetricCard",
     "_CompactTableDropZone",
     "_DropAwareListWidget",
+    "_ElidedLabel",
     "_EmptyPreviewDropCanvas",
     "_FILE_PICKER_FILTER",
     "_ImportOptionsDialog",
@@ -78,8 +80,10 @@ __all__ = [
     "_PerTableKeyDialog",
     "_RowDetailDialog",
     "_SOURCE_BADGES",
+    "_call_with_cancel",
     "_escape_mnemonic",
     "_format_row_summary",
+    "_sync_dynamic_header",
 ]
 
 # Source type label & semantic tone key (mapped to Option B soft-tinted 1px-bordered pills)
@@ -102,6 +106,34 @@ _FILE_PICKER_FILTER = (
 )
 
 _ALLOWED_DROP_EXTS: frozenset[str] = frozenset(SUPPORTED_TABLE_EXTENSIONS) | {".xls", ".doc"}
+
+
+def _call_with_cancel(
+    fn: Callable[..., Any],
+    *args: Any,
+    cancel_check: Optional[Callable[[], bool]] = None,
+    **kwargs: Any,
+) -> Any:
+    """Invoke ``fn`` forwarding ``cancel_check`` only when supported by its signature."""
+    if cancel_check is not None and "cancel_check" in inspect.signature(fn).parameters:
+        kwargs["cancel_check"] = cancel_check
+    return fn(*args, **kwargs)
+
+
+def _sync_dynamic_header(
+    mgr: Optional[TableHeaderManager],
+    *,
+    auto_fit: bool = True,
+    dataset_key: Optional[str] = None,
+) -> None:
+    """Sync dynamic table columns and forward ``dataset_key`` when supported."""
+    if mgr is None:
+        return
+    params = inspect.signature(mgr.sync_dynamic_columns).parameters
+    if "dataset_key" in params:
+        mgr.sync_dynamic_columns(auto_fit=auto_fit, dataset_key=dataset_key)
+    else:
+        mgr.sync_dynamic_columns(auto_fit=auto_fit)
 
 
 def _extract_dropped_table_paths(urls: list[Any]) -> list[str]:
@@ -256,9 +288,7 @@ class _CompactTableDropZone(QFrame):
         self.setAcceptDrops(True)
         self.setFixedHeight(38)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.setToolTip(
-            "点击浏览或拖入 Excel (.xlsx/.xlsm)、Word (.docx)、CSV、TXT，支持多 Sheet 与表头行选择"
-        )
+        self.setToolTip("拖入或点击添加文件")
 
         layout = QHBoxLayout(self)
         layout.setContentsMargins(10, 4, 10, 4)
@@ -392,29 +422,20 @@ class _EmptyPreviewDropCanvas(QFrame):
         well_lay.addWidget(self._icon_lbl)
         layout.addWidget(self._icon_well, 0, Qt.AlignmentFlag.AlignHCenter)
 
-        title = QLabel("拖入表格或文档到此区域，开始多表查重与合并")
+        title = QLabel("拖入表格或文档")
         title.setAlignment(Qt.AlignmentFlag.AlignCenter)
         title.setProperty("role", "page-title")
         layout.addWidget(title)
 
-        sub = QLabel(
-            "支持 Excel (.xlsx/.xlsm 多工作表挑选)、Word (.docx 表格与正文)、CSV / TSV、TXT，以及直接载入当前数据总库"
-        )
-        sub.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        sub.setWordWrap(True)
-        sub.setMaximumWidth(460)
-        sub.setProperty("role", "subtitle")
-        layout.addWidget(sub, 0, Qt.AlignmentFlag.AlignHCenter)
-
         btn_row = QHBoxLayout()
         btn_row.setSpacing(10)
         btn_row.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._btn_add = QPushButton("添加表格 / 文档")
+        self._btn_add = QPushButton("添加文件")
         self._btn_add.setProperty("variant", "primary")
         self._btn_add.setCursor(Qt.CursorShape.PointingHandCursor)
         self._btn_add.setIconSize(QSize(15, 15))
         self._btn_add.clicked.connect(self.add_files_clicked.emit)
-        self._btn_db = QPushButton("载入当前数据总库")
+        self._btn_db = QPushButton("载入总库")
         self._btn_db.setCursor(Qt.CursorShape.PointingHandCursor)
         self._btn_db.setIconSize(QSize(15, 15))
         self._btn_db.clicked.connect(self.load_db_clicked.emit)
@@ -461,7 +482,7 @@ class _EmptyPreviewDropCanvas(QFrame):
 
 
 class _InlineMetricBar(QFrame):
-    """Single 32px crisp inline metric bar replacing 6 heavy KPI boxes in Dedup tab."""
+    """Compact 2x3 grid metric bar keeping every label and count readable at narrow widths."""
 
     _ITEMS: tuple[tuple[str, str, str], ...] = (
         ("tables", "参与表", "accent"),
@@ -476,39 +497,50 @@ class _InlineMetricBar(QFrame):
         super().__init__(parent)
         self._theme = "dark" if theme == "dark" else "light"
         self.setProperty("summaryStrip", True)
-        self.setFixedHeight(32)
+        self.setMinimumHeight(54)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
 
-        layout = QHBoxLayout(self)
-        layout.setContentsMargins(12, 0, 12, 0)
-        layout.setSpacing(14)
+        grid = QGridLayout(self)
+        grid.setContentsMargins(12, 6, 12, 6)
+        grid.setHorizontalSpacing(12)
+        grid.setVerticalSpacing(4)
 
         mono = get_mono_font(9.0, QFont.Weight.DemiBold)
         self._dots: dict[str, QFrame] = {}
+        self._title_labels: dict[str, QLabel] = {}
         self._val_labels: dict[str, QLabel] = {}
 
         for idx, (key, title, _tone) in enumerate(self._ITEMS):
-            if idx > 0:
-                sep = QLabel("·")
-                sep.setProperty("role", "muted")
-                layout.addWidget(sep)
+            cell = QWidget()
+            cell_lay = QHBoxLayout(cell)
+            cell_lay.setContentsMargins(0, 0, 0, 0)
+            cell_lay.setSpacing(5)
 
             dot = QFrame()
             dot.setFixedSize(6, 6)
-            layout.addWidget(dot, 0, Qt.AlignmentFlag.AlignVCenter)
+            cell_lay.addWidget(dot, 0, Qt.AlignmentFlag.AlignVCenter)
             self._dots[key] = dot
 
             t_lbl = QLabel(title)
             t_lbl.setProperty("role", "subtitle")
-            layout.addWidget(t_lbl, 0, Qt.AlignmentFlag.AlignVCenter)
+            t_lbl.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Preferred)
+            t_lbl.setMinimumWidth(t_lbl.sizeHint().width())
+            cell_lay.addWidget(t_lbl, 0, Qt.AlignmentFlag.AlignVCenter)
+            self._title_labels[key] = t_lbl
 
             v_lbl = QLabel("0")
             v_lbl.setFont(mono)
             v_lbl.setProperty("role", "section")
-            layout.addWidget(v_lbl, 0, Qt.AlignmentFlag.AlignVCenter)
+            v_lbl.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Preferred)
+            v_lbl.setMinimumWidth(14)
+            cell_lay.addWidget(v_lbl, 0, Qt.AlignmentFlag.AlignVCenter)
+            cell_lay.addStretch(1)
             self._val_labels[key] = v_lbl
 
-        layout.addStretch(1)
+            row, col = divmod(idx, 3)
+            grid.addWidget(cell, row, col)
+            grid.setColumnStretch(col, 1)
+
         self.apply_theme(self._theme)
 
     def apply_theme(self, theme: str) -> None:
@@ -535,42 +567,6 @@ class _InlineMetricBar(QFrame):
         self.set_values()
 
 
-class _CompactMetricCard(QFrame):
-    """Minimal metric card retained for backwards-compatible exports."""
-
-    def __init__(self, title: str, value: str = "0", accent_color: str = "#5E6AD2", parent: Optional[QWidget] = None) -> None:
-        super().__init__(parent)
-        self._accent = accent_color
-        self.setProperty("statCard", True)
-        self.setMinimumSize(78, 58)
-        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-        lay = QVBoxLayout(self)
-        lay.setContentsMargins(8, 6, 8, 6)
-        lay.setSpacing(2)
-        top = QHBoxLayout()
-        top.setSpacing(5)
-        self._dot = QFrame()
-        self._dot.setFixedSize(6, 6)
-        self._title_lbl = QLabel(title)
-        self._title_lbl.setProperty("statTitle", True)
-        top.addWidget(self._dot)
-        top.addWidget(self._title_lbl)
-        top.addStretch()
-        lay.addLayout(top)
-        self._val_lbl = QLabel(value)
-        self._val_lbl.setProperty("statValue", True)
-        lay.addWidget(self._val_lbl)
-        self.apply_theme("light")
-
-    def apply_theme(self, theme: str) -> None:
-        p = get_palette(theme)
-        color = p["accent"] if theme == "dark" and self._accent == "#5E6AD2" else self._accent
-        self._dot.setStyleSheet(f"background-color: {color}; border-radius: 3px; border: none;")
-
-    def set_value(self, value: str) -> None:
-        self._val_lbl.setText(value)
-
-
 class TablesPreviewAndExportMixin:
     """Mixin implementing Sub-Tab 1 (数据预览), shared QTableView helpers, and background exports."""
 
@@ -581,58 +577,68 @@ class TablesPreviewAndExportMixin:
         layout.setSpacing(8)
         theme = self.ctx.config.theme
 
-        # Borderless compact toolbar (kills box-in-box border soup)
+        # 2-row compact toolbar: Row 1 keeps title readable alongside actions; Row 2 gives search full width
         top_bar = QFrame()
         top_bar.setProperty("toolbar", True)
-        top_layout = QHBoxLayout(top_bar)
-        top_layout.setContentsMargins(2, 2, 2, 2)
-        top_layout.setSpacing(8)
+        top_vbox = QVBoxLayout(top_bar)
+        top_vbox.setContentsMargins(2, 2, 2, 2)
+        top_vbox.setSpacing(6)
+
+        row1 = QHBoxLayout()
+        row1.setContentsMargins(0, 0, 0, 0)
+        row1.setSpacing(8)
 
         info_col = QVBoxLayout()
         info_col.setContentsMargins(0, 0, 0, 0)
         info_col.setSpacing(1)
-        self._preview_title = _ElidedLabel("尚未选择表格")
+        self._preview_title = _ElidedLabel("未选择表格")
         self._preview_title.setProperty("role", "section")
         info_col.addWidget(self._preview_title)
 
-        self._preview_meta = _ElidedLabel("拖入或点击右上角「添加文件」导入表格，或载入数据总库")
+        self._preview_meta = _ElidedLabel("")
         self._preview_meta.setProperty("role", "muted")
+        self._preview_meta.setVisible(False)
         info_col.addWidget(self._preview_meta)
-        top_layout.addLayout(info_col, 2)
-
-        self._preview_search = QLineEdit()
-        self._preview_search.setPlaceholderText("搜索当前表内容（支持空格多词）...")
-        self._preview_search.setClearButtonEnabled(True)
-        self._preview_search.setMinimumWidth(175)
-        self._preview_search.setMaximumWidth(280)
-        _set_leading_search_icon(self._preview_search, theme)
-        self._preview_search.textChanged.connect(lambda _: self._preview_search_timer.start())
-        top_layout.addWidget(self._preview_search, 1)
+        row1.addLayout(info_col, 1)
 
         self._btn_prev_cols = QPushButton("列管理")
         self._btn_prev_cols.setProperty("compact", True)
         self._btn_prev_cols.setIconSize(QSize(14, 14))
-        self._btn_prev_cols.setToolTip("查看列统计、重命名列名对齐合并字段或删除多余列")
+        self._btn_prev_cols.setToolTip("列管理")
         self._btn_prev_cols.setEnabled(False)
         self._btn_prev_cols.clicked.connect(lambda: self._open_column_manager(self.active_table()))
-        top_layout.addWidget(self._btn_prev_cols)
+        row1.addWidget(self._btn_prev_cols)
 
         self._btn_prev_single_dedup = QPushButton("单表去重")
         self._btn_prev_single_dedup.setProperty("compact", True)
-        self._btn_prev_single_dedup.setToolTip("快速对当前表执行表内查重并在查重视图查看结果")
+        self._btn_prev_single_dedup.setToolTip("单表查重")
         self._btn_prev_single_dedup.setEnabled(False)
         self._btn_prev_single_dedup.clicked.connect(lambda: self._run_single_table_dedup(self.active_table()))
-        top_layout.addWidget(self._btn_prev_single_dedup)
+        row1.addWidget(self._btn_prev_single_dedup)
+        top_vbox.addLayout(row1)
+
+        row2 = QHBoxLayout()
+        row2.setContentsMargins(0, 0, 0, 0)
+        row2.setSpacing(8)
+
+        self._preview_search = QLineEdit()
+        self._preview_search.setPlaceholderText("搜索...")
+        self._preview_search.setClearButtonEnabled(True)
+        self._preview_search.setMinimumWidth(0)
+        _set_leading_search_icon(self._preview_search, theme)
+        self._preview_search.textChanged.connect(lambda _: self._preview_search_timer.start())
+        row2.addWidget(self._preview_search, 1)
 
         self._btn_prev_col_menu = QPushButton()
         self._btn_prev_col_menu.setProperty("iconOnly", True)
         self._btn_prev_col_menu.setIconSize(QSize(15, 15))
-        self._btn_prev_col_menu.setToolTip("自定义显示列、自动调整列宽或恢复默认顺序")
+        self._btn_prev_col_menu.setToolTip("显示列设置")
         self._btn_prev_col_menu.setEnabled(False)
         self._btn_prev_col_menu.clicked.connect(
             lambda: self._open_header_menu_below(self._btn_prev_col_menu, self._preview_header_mgr)
         )
-        top_layout.addWidget(self._btn_prev_col_menu)
+        row2.addWidget(self._btn_prev_col_menu)
+        top_vbox.addLayout(row2)
 
         layout.addWidget(top_bar)
 
@@ -662,10 +668,6 @@ class TablesPreviewAndExportMixin:
         self._preview_footer.setProperty("role", "muted")
         bottom_row.addWidget(self._preview_footer)
         bottom_row.addStretch()
-
-        hint_lbl = QLabel("双击行查看详情 · Ctrl+C 复制 · 右键表头自定义列")
-        hint_lbl.setProperty("role", "muted")
-        bottom_row.addWidget(hint_lbl)
 
         self._btn_prev_export = QPushButton("导出  ")
         self._btn_prev_export.setProperty("compact", True)
@@ -848,13 +850,13 @@ class TablesPreviewAndExportMixin:
 
         if tbl is None:
             self._preview_model.clear()
-            if self._preview_header_mgr is not None:
-                self._preview_header_mgr.sync_dynamic_columns(auto_fit=False)
+            _sync_dynamic_header(self._preview_header_mgr, auto_fit=False, dataset_key="")
             self._reset_table_view_sort_indicator(self._preview_table)
             self._preview_stack.setCurrentIndex(0)
-            self._preview_title.setText("尚未选择表格")
+            self._preview_title.setText("未选择表格")
             self._preview_title.setToolTip("")
-            self._preview_meta.setText("拖入或点击右上角「添加文件」导入表格，或载入数据总库")
+            self._preview_meta.setText("")
+            self._preview_meta.setVisible(False)
             self._preview_meta.setToolTip("")
             self._preview_footer.setText("显示 0 / 0 行")
             self._sync_controls_state()
@@ -866,14 +868,15 @@ class TablesPreviewAndExportMixin:
         self._preview_title.setToolTip(title_text)
         meta_parts = [f"{tbl.row_count:,} 行 × {tbl.col_count} 列"]
         if tbl.sheet_name:
-            meta_parts.append(f"子表：{tbl.sheet_name}")
+            meta_parts.append(tbl.sheet_name)
         if tbl.source_path:
-            meta_parts.append(f"文件：{Path(tbl.source_path).name}")
+            meta_parts.append(Path(tbl.source_path).name)
         uncached = int(tbl.metadata.get("uncached_formula_count", 0) or 0)
         if uncached > 0:
-            meta_parts.append(f"含 {uncached} 个未缓存公式单元")
+            meta_parts.append(f"含 {uncached} 个未缓存公式")
         meta_text = " · ".join(meta_parts)
         self._preview_meta.setText(meta_text)
+        self._preview_meta.setVisible(True)
         self._preview_meta.setToolTip(f"{meta_text}\n{tbl.source_path}" if tbl.source_path else meta_text)
 
         mono_cols: set[int] = set()
@@ -890,8 +893,8 @@ class TablesPreviewAndExportMixin:
             copy_columns=mono_cols,
             reset_filter=True,
         )
-        if self._preview_header_mgr is not None:
-            self._preview_header_mgr.sync_dynamic_columns(auto_fit=True)
+        ds_key = f"preview:{tbl.table_id}:{tbl.row_count}:{','.join(tbl.headers)}"
+        _sync_dynamic_header(self._preview_header_mgr, auto_fit=True, dataset_key=ds_key)
         self._reset_table_view_sort_indicator(self._preview_table)
         self._update_preview_footer()
         self._sync_controls_state()
@@ -933,10 +936,10 @@ class TablesPreviewAndExportMixin:
         self._remember_export_dir(save_path)
         snap = table.clone(new_id=table.table_id)
         exporters = {
-            "xlsx": lambda: export_table_excel(snap, save_path),
-            "docx": lambda: export_table_word(snap, save_path, title=snap.name),
-            "csv": lambda: export_table_csv(snap, save_path),
-            "txt": lambda: export_table_txt(snap, save_path),
+            "xlsx": lambda cc=None: _call_with_cancel(export_table_excel, snap, save_path, cancel_check=cc),
+            "docx": lambda cc=None: _call_with_cancel(export_table_word, snap, save_path, title=snap.name, cancel_check=cc),
+            "csv": lambda cc=None: _call_with_cancel(export_table_csv, snap, save_path, cancel_check=cc),
+            "txt": lambda cc=None: _call_with_cancel(export_table_txt, snap, save_path, cancel_check=cc),
         }
         self._start_export_worker(exporters[fmt], success_msg=f"导出成功：{Path(save_path).name}", error_title="导出失败")
 
@@ -953,7 +956,7 @@ class TablesPreviewAndExportMixin:
         self._remember_export_dir(save_path)
         snaps = [t.clone(new_id=t.table_id) for t in tables]
         self._start_export_worker(
-            lambda: export_multiple_tables_workbook(snaps, save_path),
+            lambda cc=None: _call_with_cancel(export_multiple_tables_workbook, snaps, save_path, cancel_check=cc),
             success_msg=f"已将 {len(snaps)} 张表打包导出至 {Path(save_path).name}",
             error_title="打包导出失败",
         )
