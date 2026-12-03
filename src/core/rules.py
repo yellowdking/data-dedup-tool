@@ -141,13 +141,13 @@ def get_builtin_rules() -> list[CustomRule]:
         CustomRule(
             id="builtin_num_alpha_compact",
             name="数字+字母紧凑编码",
-            pattern=r"(?<![A-Za-z0-9])(\d{2,3}[A-Za-z]{2,6})([1-9]\d{2,3})(?![A-Za-z0-9])",
-            format_template="{1}-{2}",
+            pattern=r"(?<![A-Za-z0-9])(\d{2,4})([A-Za-z]{2,6})(\d{3,4})(?![0-9])",
+            format_template="{1}{2}-{3}",
             priority=38,
             enabled=True,
             is_builtin=True,
             category="数字字母前缀",
-            description="识别无分隔符的数字+字母系列编码（如 300ABC123、200XYZ2345）",
+            description="识别无分隔符的数字+字母系列编码（如 300ABC123、200ABC001、1000PRO1234）",
             example="300ABC123 -> 300ABC-123",
         ),
         CustomRule(

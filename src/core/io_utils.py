@@ -69,6 +69,38 @@ DEFAULT_COMPANION_EXTENSIONS: frozenset[str] = frozenset(DEFAULT_COMPANION_EXTEN
 _LEGACY_CJK_ENCODINGS: tuple[str, ...] = ("gb18030", "cp932", "big5")
 
 _RE_FLOAT_INT_STR = re.compile(r"^(-?\d+)\.0+$")
+_RE_SURROGATES = re.compile(r"[\ud800-\udfff]")
+
+
+def sanitize_surrogates(text: str) -> str:
+    """Safely replace unpaired UTF-16 surrogates (``\\ud800``–``\\udfff``) with U+FFFD."""
+    if not text:
+        return "" if text is None else str(text)
+    if not isinstance(text, str):
+        text = str(text)
+    return _RE_SURROGATES.sub("\ufffd", text)
+
+
+def is_safe_local_file_for_trash(path_str: str) -> bool:
+    """Return True ONLY if ``path_str`` is a safe existing local regular file for trash."""
+    if not isinstance(path_str, str):
+        return False
+    s = path_str.strip()
+    if not s:
+        return False
+    if s.startswith("\\\\") or s.startswith("//") or "://" in s:
+        return False
+    try:
+        p = Path(s)
+        if p.drive.startswith(("\\\\", "//")):
+            return False
+        if not p.is_absolute():
+            return False
+        if p.is_symlink():
+            return False
+        return p.is_file()
+    except OSError:
+        return False
 
 
 def normalize_companion_extensions(

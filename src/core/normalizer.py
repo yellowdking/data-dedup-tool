@@ -207,11 +207,7 @@ FALSE_POSITIVE_CODES: frozenset[str] = frozenset(
         "TOP-10",
         "TOP-20",
         "TOP-50",
-        "TOP-100",
-        "TOP-200",
         "TOP-250",
-        "TOP-500",
-        "TOP-1000",
         "ITEM01",
         "ITEM02",
         "ITEM03",
@@ -306,9 +302,6 @@ FALSE_POSITIVE_PREFIXES: frozenset[str] = frozenset(
         "TEL",
         "FAX",
         "QQ",
-        "NO",
-        "RANK",
-        "PAGE",
     }
 )
 
@@ -407,8 +400,9 @@ _RE_DOMAIN_PREFIX = re.compile(
 # such as `ABC-123.cn.mp4`, `ABC-123.jp.mkv`, `PRJ-0042.vip.mp4`, `S2M-001.tv.mp4`.
 _RE_HYPHEN_CODE_HOST = re.compile(
     r"^(?:"
-    r"FC2(?:-PPV)?-\d{5,7}|"
-    r"[A-Za-z]{2,7}-\d{2,6}|"
+    r"FC2(?:[-.]?PPV)?[-.]\d{5,7}|"
+    r"[A-Za-z]{2,7}-\d{2,7}|"
+    r"[A-Za-z]-\d{3,5}|"
     r"\d{2,4}[A-Za-z]{2,6}-\d{2,5}|"
     r"[A-Za-z][A-Za-z0-9]{1,11}-\d{2,5}|"
     r"[A-Za-z]{2,4}-[A-Za-z]{1,2}-\d{2,5}|"
@@ -418,7 +412,28 @@ _RE_HYPHEN_CODE_HOST = re.compile(
     r")$",
     re.IGNORECASE,
 )
-_RE_COMPACT_CODE_HOST = re.compile(r"^[A-Za-z]{2,6}\d{3,5}$")
+_RE_COMPACT_CODE_HOST = re.compile(
+    r"^(?:[A-Za-z]{2,6}\d{3,5}|[nk]\d{4})(?:UC|CH|CHS|CHT|C|U|R)?$",
+    re.IGNORECASE,
+)
+_RE_NUM_ALPHA_COMPACT_HOST = re.compile(
+    r"^(\d{1,4})([A-Za-z]{2,6})(\d{3,5})(?:UC|CH|CHS|CHT|C|U|pl|ps|hhb|so|re|r)?$",
+    re.IGNORECASE,
+)
+_RE_DOT_CODE_HOST = re.compile(r"^(?:FC2(?:\.PPV)?\.\d{5,7}|([A-Za-z]{2,7})\.(\d{3,6}))$", re.IGNORECASE)
+_DOT_SAFE_SEGMENTS: frozenset[str] = frozenset(
+    {
+        "c", "uc", "u", "ch", "chs", "cht", "sub", "subs", "unc", "leak", "raw", "full",
+        "4k", "8k", "2k", "fhd", "uhd", "qhd", "hd", "sd", "vr",
+        "4320p", "2160p", "1440p", "1080p", "1080i", "720p", "720i", "540p", "480p", "360p",
+        "h264", "h265", "x264", "x265", "hevc", "avc", "aac", "flac", "10bit", "8bit", "60fps",
+        "cd1", "cd2", "cd3", "cd4", "part1", "part2", "part3", "disc1", "disc2", "disk1", "disk2",
+    }
+)
+_RE_TRAILING_HYPHEN_TAG = re.compile(
+    r"(?:-(?:UC|CH|CHS|CHT|UNC|LEAK|SUB|SUBS|FHD|UHD|4K|8K|1080P|720P|CD\d+|PART\d+|PT\d+|DISC\d+|DISK\d+|[CUABDEF]))+$",
+    re.IGNORECASE,
+)
 
 _RE_UUID = re.compile(
     r"(?<![A-Za-z0-9])[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?![A-Za-z0-9])",
@@ -544,6 +559,24 @@ _RE_KNOWN_TAG_OR_PART_HEAD = re.compile(
 _RE_SUFFIX_NUM_PART = re.compile(r"^(?:[-_]([1-9])(?![A-Za-z0-9]))")
 
 
+def _is_compact_host_code(stem: str) -> bool:
+    if _RE_COMPACT_CODE_HOST.match(stem):
+        m_parts = re.match(r"^([A-Za-z]+)(\d+)", stem)
+        if m_parts:
+            p_up, n_up = m_parts.group(1).upper(), m_parts.group(2)
+            return p_up not in NON_SEGMENT_TOKENS and not is_false_positive(p_up, n_up, stem)
+    m_na = _RE_NUM_ALPHA_COMPACT_HOST.match(stem)
+    if m_na:
+        lead, alpha, num = m_na.group(1), m_na.group(2).upper(), m_na.group(3)
+        if len(lead) == 4 and lead[:2] in {"19", "20"}:
+            return False
+        if alpha in NON_SEGMENT_TOKENS:
+            return False
+        pref = f"{lead}{alpha}" if int(lead) >= 200 else alpha
+        return not is_false_positive(pref, num, stem)
+    return False
+
+
 def _strip_domain_match(m: re.Match) -> str:
     """Replace site/domain watermarks while preserving `<CODE>.<lang/tier>` stems like `ABC-123.cn`."""
     host = m.group("host")
@@ -554,18 +587,30 @@ def _strip_domain_match(m: re.Match) -> str:
     if host.lower().startswith("www.") or "@" in trail:
         return " "
 
-    # Single-label host matching a hyphenated catalog code (e.g. `ABC-123.cn`, `PRJ-0042.vip`):
-    # keep the catalog code intact and only drop `.tld`.
-    if "." not in host:
-        if _RE_HYPHEN_CODE_HOST.match(host):
-            return f"{host}{trail or ' '}"
-        if (
-            tld not in _STRICT_GENERIC_TLDS
-            and _RE_COMPACT_CODE_HOST.match(host)
-            and (not trail or trail[0].isspace())
+    is_strict = tld in _STRICT_GENERIC_TLDS
+    dot_parts = host.split(".")
+    while len(dot_parts) > 1 and dot_parts[-1].lower() in _DOT_SAFE_SEGMENTS:
+        dot_parts.pop()
+    stem = ".".join(dot_parts)
+
+    if "." not in stem:
+        base_hyphen = _RE_TRAILING_HYPHEN_TAG.sub("", stem)
+        if _RE_HYPHEN_CODE_HOST.match(stem) or (
+            not is_strict and base_hyphen != stem and _RE_HYPHEN_CODE_HOST.match(base_hyphen)
         ):
-            m_parts = re.match(r"^([A-Za-z]+)(\d+)$", host)
-            if m_parts and not is_false_positive(m_parts.group(1), m_parts.group(2), host):
+            if not is_strict or not trail or trail[0].isspace():
+                return f"{host}{trail or ' '}"
+        if not is_strict and (not trail or trail[0].isspace()) and _is_compact_host_code(stem):
+            return f"{host}{trail or ' '}"
+        return " "
+
+    if not is_strict and (not trail or trail[0].isspace()):
+        m_dot = _RE_DOT_CODE_HOST.match(stem)
+        if m_dot:
+            if not m_dot.group(1):
+                return f"{host}{trail or ' '}"
+            p_up, n_up = m_dot.group(1).upper(), m_dot.group(2)
+            if p_up not in NON_SEGMENT_TOKENS and not is_false_positive(p_up, n_up, stem):
                 return f"{host}{trail or ' '}"
 
     return " "
@@ -632,7 +677,7 @@ def is_companion_extension(
     return norm in normalize_companion_extensions(companion_exts)
 
 
-_RE_RANKING_MIXED_PREFIX = re.compile(r"^(?:TOP|RANK|PAGE|NO|ITEM)\d+$")
+_RE_RANKING_MIXED_PREFIX = re.compile(r"^(?:TOP|RANK|PAGE|NO|ITEM)(?:0\d|\d{2,})$")
 _RE_COMPACT_ITEM_TOKEN = re.compile(r"^ITEM\d+$")
 
 
@@ -644,21 +689,29 @@ def is_false_positive(prefix: str, number: str, raw_token: str = "") -> bool:
     compact = f"{p_up}{n_up}"
     hyphen = f"{p_up}-{n_up}"
 
-    if raw_up in FALSE_POSITIVE_CODES or compact in FALSE_POSITIVE_CODES or hyphen in FALSE_POSITIVE_CODES:
+    has_sep = "-" in raw_up or "_" in raw_up
+    if raw_up in FALSE_POSITIVE_CODES or hyphen in FALSE_POSITIVE_CODES or (
+        not has_sep and compact in FALSE_POSITIVE_CODES
+    ):
         return True
     if p_up in FALSE_POSITIVE_PREFIXES:
         return True
     # Block ranking/list tokens such as TOP250, TOP100, TOP10, Top 01, TOP.005 while
-    # preserving explicit hyphenated catalog codes like TOP-001 (unless in FALSE_POSITIVE_CODES).
-    if p_up == "TOP" and (not raw_up or ("-" not in raw_up and "_" not in raw_up)):
+    # preserving explicit hyphenated catalog codes like TOP-001 / TOP-100.
+    if p_up == "TOP" and (not raw_up or not has_sep):
         return True
+    # Allow explicit hyphenated 3+ digit catalog codes (`NO-001`, `RANK-123`, `PAGE-123`)
+    # while blocking ranking-list prefixes (`No.1`, `NO.005`, `NO123`, `Rank 12`, `RANK-05`).
+    if p_up in {"NO", "RANK", "PAGE"}:
+        if not has_sep or not n_up.isdigit() or len(n_up) < 3:
+            return True
     # Block compact/short numbered list tokens like ITEM01, ITEM001, ITEM-01 while
     # preserving separated 3+ digit catalog codes like `ITEM 123` / `ITEM-123`.
     if p_up == "ITEM" and (
         bool(_RE_COMPACT_ITEM_TOKEN.match(raw_up)) or (n_up.isdigit() and len(n_up) <= 2)
     ):
         return True
-    # Block mixed-alnum ranking prefixes like `TOP250-001` or `RANK05-123`.
+    # Block mixed-alnum ranking prefixes like `TOP250-001` or `RANK05-123` (allow `NO1-001`).
     if _RE_RANKING_MIXED_PREFIX.match(p_up):
         return True
     # Catch leading digits + tech/ranking suffix like 60FPS, 10BIT, 1080P, 12RANK, 12NO.
@@ -673,12 +726,11 @@ def is_false_positive(prefix: str, number: str, raw_token: str = "") -> bool:
         "MB",
         "KB",
         "TB",
-        "RANK",
-        "PAGE",
-        "NO",
     }:
         return True
-    if alpha_tail == "TOP" and ("-" not in raw_up and "_" not in raw_up):
+    if alpha_tail in {"RANK", "PAGE", "NO"} and (not has_sep or not n_up.isdigit() or len(n_up) < 3):
+        return True
+    if alpha_tail == "TOP" and not has_sep:
         return True
     return False
 
