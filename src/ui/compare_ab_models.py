@@ -10,22 +10,13 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Optional, Sequence
+from typing import Any, Callable, Optional, Sequence
 
-from PySide6.QtCore import QAbstractTableModel, QModelIndex, Qt, Signal
+from PySide6.QtCore import QAbstractTableModel, QModelIndex, Qt, QTimer, Signal
 from PySide6.QtGui import QBrush, QColor, QDragEnterEvent, QDropEvent, QFont
 from PySide6.QtWidgets import (
-    QAbstractItemView,
-    QFrame,
-    QHBoxLayout,
-    QHeaderView,
-    QLabel,
-    QPlainTextEdit,
-    QProgressBar,
-    QSizePolicy,
-    QTableView,
-    QVBoxLayout,
-    QWidget,
+    QAbstractItemView, QFrame, QHBoxLayout, QHeaderView, QLabel, QPlainTextEdit,
+    QProgressBar, QSizePolicy, QSplitter, QTableView, QVBoxLayout, QWidget,
 )
 
 from src.core.dedup import database_records_to_parse_results
@@ -87,8 +78,7 @@ def _stop_worker_safely(worker: Optional[WorkerThread], timeout_ms: int = 3000) 
             return
         worker.cancel()
         for sig_name in ("progress", "succeeded", "failed", "cancelled"):
-            sig = getattr(worker, sig_name, None)
-            if sig is not None:
+            if (sig := getattr(worker, sig_name, None)) is not None:
                 try:
                     sig.disconnect()
                 except (RuntimeError, TypeError):
@@ -99,11 +89,100 @@ def _stop_worker_safely(worker: Optional[WorkerThread], timeout_ms: int = 3000) 
         pass
 
 
+def make_resize_fit_debouncer(
+    parent: QWidget, callback: Callable[[], None], delay_ms: int = 50
+) -> QTimer:
+    """Create a single-shot QTimer debouncing viewport column-fit on resize."""
+    timer = QTimer(parent)
+    timer.setSingleShot(True)
+    timer.setInterval(delay_ms)
+    timer.timeout.connect(callback)
+    return timer
+
+
+def restore_splitter_sizes(
+    splitter: QSplitter, ctx: Any, key: str, default_sizes: Sequence[int]
+) -> None:
+    """Restore persisted splitter sizes from config_manager with safe fallback."""
+    cm = getattr(ctx, "config_manager", None)
+    getter = getattr(cm, "get_splitter_sizes", None)
+    sizes = getter(key) if callable(getter) else None
+    if isinstance(sizes, Sequence) and len(sizes) == len(default_sizes):
+        vals = [max(60, int(s)) for s in sizes]
+        if all(v > 0 for v in vals):
+            splitter.setSizes(vals)
+            return
+    splitter.setSizes(list(default_sizes))
+
+
+def save_splitter_sizes(
+    splitter: Optional[QSplitter], ctx: Any, key: str, *, persist: bool = False, from_move: bool = False
+) -> None:
+    """Save non-collapsed splitter sizes via config_manager (silently ignoring mocks)."""
+    if splitter is None:
+        return
+    if from_move:
+        splitter.setProperty("_user_moved", True)
+    elif not (splitter.isVisible() or splitter.property("_user_moved")):
+        return
+    sizes = [int(s) for s in splitter.sizes()]
+    if len(sizes) < 2 or any(s <= 0 for s in sizes):
+        return
+    cm = getattr(ctx, "config_manager", None)
+    setter = getattr(cm, "set_splitter_sizes", None)
+    if callable(setter):
+        try:
+            setter(key, sizes)
+        except Exception:
+            pass
+    if persist and callable(getattr(cm, "save", None)):
+        try:
+            cm.save()
+        except OSError:
+            pass
+
+
+def extract_drop_paths(
+    event: Any,
+    *,
+    allowed_exts: Optional[frozenset[str] | set[str]] = None,
+    allow_dirs: bool = False,
+) -> list[str]:
+    """Return valid local file/folder paths from a Qt drag/drop event."""
+    mime = event.mimeData() if hasattr(event, "mimeData") else None
+    if mime is None or not mime.hasUrls():
+        return []
+    out: list[str] = []
+    for url in mime.urls():
+        if not url.isLocalFile():
+            continue
+        p = Path(url.toLocalFile())
+        if p.is_dir():
+            if allow_dirs:
+                out.append(str(p))
+        elif p.is_file() and (allowed_exts is None or p.suffix.lower() in allowed_exts):
+            out.append(str(p))
+    return out
+
+
+def get_ctx_db_display_name(ctx: Any, db_path: str) -> str:
+    """Resolve DB display name via ctx or config_manager, falling back to stem."""
+    fn = getattr(ctx, "get_db_display_name", None)
+    if callable(fn):
+        return str(fn(db_path))
+    cm = getattr(ctx, "config_manager", None)
+    cm_fn = getattr(cm, "get_db_display_name", None)
+    if callable(cm_fn):
+        return str(cm_fn(db_path))
+    return Path(db_path).stem or db_path
+
+
 class _DroppablePlainTextEdit(QPlainTextEdit):
-    """QPlainTextEdit accepting pasted multi-line text and dropped local files."""
+    """QPlainTextEdit accepting pasted multi-line text, Ctrl+Enter submit, and dropped local files."""
 
     file_dropped = Signal(str)
     files_dropped = Signal(list)
+    submit_requested = Signal()
 
     def _set_drag_active(self, active: bool) -> None:
         self.setProperty("dragActive", active)
@@ -111,13 +190,17 @@ class _DroppablePlainTextEdit(QPlainTextEdit):
 
     @staticmethod
     def _extract_local_files(event: Any) -> list[str]:
-        if not event.mimeData().hasUrls():
-            return []
-        return [
-            url.toLocalFile()
-            for url in event.mimeData().urls()
-            if url.isLocalFile() and Path(url.toLocalFile()).is_file()
-        ]
+        return extract_drop_paths(event)
+
+    def keyPressEvent(self, event: Any) -> None:
+        if (
+            event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter)
+            and event.modifiers() & Qt.KeyboardModifier.ControlModifier
+        ):
+            event.accept()
+            self.submit_requested.emit()
+            return
+        super().keyPressEvent(event)
 
     def dragEnterEvent(self, event: QDragEnterEvent) -> None:
         if self._extract_local_files(event):
@@ -176,32 +259,25 @@ def _build_files_preview_text(paths: list[str]) -> str:
     """Build a fast, non-blocking visual preview for selected files."""
     if len(paths) == 1:
         p = Path(paths[0])
-        if p.suffix.lower() in _AB_TEXT_FILE_EXTS:
-            lines: list[str] = []
-            total_chars = 0
-            truncated = False
-            try:
-                with p.open("r", encoding="utf-8-sig", errors="replace") as fh:
-                    for idx, raw in enumerate(fh):
-                        if idx >= _AB_VISUAL_PREVIEW_LINES:
-                            truncated = True
-                            break
-                        line = raw.rstrip("\r\n")
-                        if total_chars + len(line) > _AB_VISUAL_PREVIEW_CHARS:
-                            truncated = True
-                            break
-                        lines.append(line)
-                        total_chars += len(line) + 1
-            except OSError:
-                return f"[文件] {p.name}"
-            if truncated:
-                lines.append(f"... 仅预览前 {len(lines)} 行")
-            return "\n".join(lines) if lines else f"[空文件] {p.name}"
-        return f"[文档文件] {p.name}\n路径：{p}"
+        if p.suffix.lower() not in _AB_TEXT_FILE_EXTS:
+            return f"[文档文件] {p.name}\n路径：{p}"
+        lines, total_chars, truncated = [], 0, False
+        try:
+            with p.open("r", encoding="utf-8-sig", errors="replace") as fh:
+                for idx, raw in enumerate(fh):
+                    line = raw.rstrip("\r\n")
+                    if idx >= _AB_VISUAL_PREVIEW_LINES or total_chars + len(line) > _AB_VISUAL_PREVIEW_CHARS:
+                        truncated = True
+                        break
+                    lines.append(line)
+                    total_chars += len(line) + 1
+        except OSError:
+            return f"[文件] {p.name}"
+        if truncated:
+            lines.append(f"... 仅预览前 {len(lines)} 行")
+        return "\n".join(lines) if lines else f"[空文件] {p.name}"
 
-    lines = [f"已选 {len(paths)} 个文件："]
-    for idx, item in enumerate(paths[:50], start=1):
-        lines.append(f"  {idx}. {Path(item).name}")
+    lines = [f"已选 {len(paths)} 个文件："] + [f"  {i}. {Path(it).name}" for i, it in enumerate(paths[:50], 1)]
     if len(paths) > 50:
         lines.append(f"  ... 另有 {len(paths) - 50} 个文件")
     return "\n".join(lines)
@@ -245,8 +321,7 @@ def _build_checklist_tooltip(entry: ChecklistEntry) -> str:
             lines.append(f"基准A标签: {entry.matched_a_tags}")
         if entry.matched_a_names:
             lines.append("基准A匹配文件:")
-            for name in entry.matched_a_names[:10]:
-                lines.append(f"  · {name}")
+            lines.extend(f"  · {n}" for n in entry.matched_a_names[:10])
             if len(entry.matched_a_names) > 10:
                 lines.append(f"  ... 共 {len(entry.matched_a_names)} 个文件")
     return "\n".join(lines)
@@ -271,19 +346,16 @@ class _CoverageThemedModel(_ThemedTableModelMixin, QAbstractTableModel):
 
     def _refresh_theme_colors(self) -> None:
         super()._refresh_theme_colors()
-        p = get_palette(self._theme)
-        is_dark = self._theme == "dark"
-        self._color_status_matched = QColor(p.get("success", "#4ADE80" if is_dark else "#15803D"))
-        self._color_status_missing = QColor(p.get("danger", "#FB7185" if is_dark else "#B91C1C"))
-        self._color_status_unrec = QColor(p.get("warning", "#FBBF24" if is_dark else "#B45309"))
-        self._bg_matched = QBrush(
-            QColor(p.get("row_tint_matched", "#111E17" if is_dark else "#F6FBF7"))
-        )
-        self._bg_missing = QBrush(
-            QColor(p.get("row_tint_missing", "#221417" if is_dark else "#FEF7F7"))
-        )
-        self._bg_unrec = QBrush(
-            QColor(p.get("warning_soft", "#261E0F" if is_dark else "#FFFBEB"))
+        p, d = get_palette(self._theme), self._theme == "dark"
+        self._color_status_matched = QColor(p.get("success", "#4ADE80" if d else "#15803D"))
+        self._color_status_missing = QColor(p.get("danger", "#FB7185" if d else "#B91C1C"))
+        self._color_status_unrec = QColor(p.get("warning", "#FBBF24" if d else "#B45309"))
+        self._bg_matched, self._bg_missing, self._bg_unrec = (
+            QBrush(QColor(p.get(k, dv))) for k, dv in (
+                ("row_tint_matched", "#111E17" if d else "#F6FBF7"),
+                ("row_tint_missing", "#221417" if d else "#FEF7F7"),
+                ("warning_soft", "#261E0F" if d else "#FFFBEB"),
+            )
         )
 
     def set_theme(self, theme: str) -> None:
@@ -295,13 +367,19 @@ class _CoverageThemedModel(_ThemedTableModelMixin, QAbstractTableModel):
         rows, cols = self.rowCount(), self.columnCount()
         if rows > 0 and cols > 0:
             self.dataChanged.emit(
-                self.index(0, 0),
-                self.index(rows - 1, cols - 1),
+                self.index(0, 0), self.index(rows - 1, cols - 1),
                 [Qt.ItemDataRole.ForegroundRole, Qt.ItemDataRole.BackgroundRole, ROLE_BADGE],
             )
 
     def column_specs(self) -> list[ColumnSpec]:
         return list(self.COLUMN_SPECS)
+
+    def entries(self) -> list[Any]:
+        return list(self._row_store())
+
+    def entry_at(self, row: int) -> Optional[Any]:
+        rows = self._row_store()
+        return rows[row] if 0 <= row < len(rows) else None
 
     def rowCount(self, parent: QModelIndex = QModelIndex()) -> int:
         return 0 if parent.isValid() else len(self._row_store())
@@ -309,12 +387,7 @@ class _CoverageThemedModel(_ThemedTableModelMixin, QAbstractTableModel):
     def columnCount(self, parent: QModelIndex = QModelIndex()) -> int:
         return 0 if parent.isValid() else len(self.COLUMN_SPECS)
 
-    def headerData(
-        self,
-        section: int,
-        orientation: Qt.Orientation,
-        role: int = Qt.ItemDataRole.DisplayRole,
-    ) -> Any:
+    def headerData(self, section: int, orientation: Qt.Orientation, role: int = Qt.ItemDataRole.DisplayRole) -> Any:
         if role == Qt.ItemDataRole.DisplayRole:
             if orientation == Qt.Orientation.Horizontal and 0 <= section < len(self.COLUMN_SPECS):
                 return self.COLUMN_SPECS[section].label
@@ -385,14 +458,8 @@ class ChecklistTableModel(_CoverageThemedModel):
         missing = sum(1 for e in self._all_entries if e.status == "missing")
         return total, matched, missing
 
-    def entries(self) -> list[ChecklistEntry]:
-        return list(self._visible_entries)
-
     def all_entries(self) -> list[ChecklistEntry]:
         return list(self._all_entries)
-
-    def entry_at(self, row: int) -> Optional[ChecklistEntry]:
-        return self._visible_entries[row] if 0 <= row < len(self._visible_entries) else None
 
     def _matches_filter(self, entry: ChecklistEntry, q: str) -> bool:
         if self._status_filter != "all" and entry.status != self._status_filter:
@@ -483,13 +550,9 @@ class ChecklistTableModel(_CoverageThemedModel):
     def sort(self, column: int, order: Qt.SortOrder = Qt.SortOrder.AscendingOrder) -> None:
         if column < 0:
             return
-        self._sort_column = column
-        self._sort_order = order
+        self._sort_column, self._sort_order = column, order
         _sort_with_persistent_indexes(
-            self,
-            self._visible_entries,
-            self._sort_key_for_column(column),
-            order == Qt.SortOrder.DescendingOrder,
+            self, self._visible_entries, self._sort_key_for_column(column), order == Qt.SortOrder.DescendingOrder
         )
 
 
@@ -518,12 +581,6 @@ class MissingOnlyTableModel(_CoverageThemedModel):
         self._entries = list(entries)
         self._source_b_name = source_b_name
         self.endResetModel()
-
-    def entries(self) -> list[ChecklistEntry]:
-        return list(self._entries)
-
-    def entry_at(self, row: int) -> Optional[ChecklistEntry]:
-        return self._entries[row] if 0 <= row < len(self._entries) else None
 
     def _source_label(self, entry: ChecklistEntry) -> str:
         if entry.target_item and entry.target_item.source_name:
@@ -556,14 +613,10 @@ class MissingOnlyTableModel(_CoverageThemedModel):
         if column < 0:
             return
         keys = {
-            0: lambda e: e.order_index,
-            1: lambda e: ((e.canonical_code or "").lower(), e.order_index),
-            2: lambda e: ((e.target_text or "").lower(), e.order_index),
-            3: lambda e: (self._source_label(e).lower(), e.order_index),
+            0: lambda e: e.order_index, 1: lambda e: ((e.canonical_code or "").lower(), e.order_index),
+            2: lambda e: ((e.target_text or "").lower(), e.order_index), 3: lambda e: (self._source_label(e).lower(), e.order_index),
         }
-        _sort_with_persistent_indexes(
-            self, self._entries, keys.get(column, keys[0]), order == Qt.SortOrder.DescendingOrder
-        )
+        _sort_with_persistent_indexes(self, self._entries, keys.get(column, keys[0]), order == Qt.SortOrder.DescendingOrder)
 
 
 class MatchedDetailTableModel(_CoverageThemedModel):
@@ -591,12 +644,6 @@ class MatchedDetailTableModel(_CoverageThemedModel):
         self.beginResetModel()
         self._entries = list(entries)
         self.endResetModel()
-
-    def entries(self) -> list[ChecklistEntry]:
-        return list(self._entries)
-
-    def entry_at(self, row: int) -> Optional[ChecklistEntry]:
-        return self._entries[row] if 0 <= row < len(self._entries) else None
 
     def data(self, index: QModelIndex, role: int = Qt.ItemDataRole.DisplayRole) -> Any:
         if not index.isValid() or not (0 <= index.row() < len(self._entries)):
@@ -634,16 +681,11 @@ class MatchedDetailTableModel(_CoverageThemedModel):
         if column < 0:
             return
         keys = {
-            0: lambda e: e.order_index,
-            1: lambda e: ((e.canonical_code or "").lower(), e.order_index),
-            2: lambda e: ((e.target_text or "").lower(), e.order_index),
-            3: lambda e: (e.matched_a_count, e.order_index),
-            4: lambda e: (" | ".join(e.matched_a_names).lower(), e.order_index),
-            5: lambda e: ((e.matched_a_tags or "").lower(), e.order_index),
+            0: lambda e: e.order_index, 1: lambda e: ((e.canonical_code or "").lower(), e.order_index),
+            2: lambda e: ((e.target_text or "").lower(), e.order_index), 3: lambda e: (e.matched_a_count, e.order_index),
+            4: lambda e: (" | ".join(e.matched_a_names).lower(), e.order_index), 5: lambda e: ((e.matched_a_tags or "").lower(), e.order_index),
         }
-        _sort_with_persistent_indexes(
-            self, self._entries, keys.get(column, keys[0]), order == Qt.SortOrder.DescendingOrder
-        )
+        _sort_with_persistent_indexes(self, self._entries, keys.get(column, keys[0]), order == Qt.SortOrder.DescendingOrder)
 
 
 class OnlyInATableModel(_CoverageThemedModel):
@@ -709,10 +751,7 @@ class OnlyInATableModel(_CoverageThemedModel):
             align = Qt.AlignmentFlag.AlignCenter if col in (1, 3) else Qt.AlignmentFlag.AlignLeft
             return int(align | Qt.AlignmentFlag.AlignVCenter)
         if role == Qt.ItemDataRole.ToolTipRole:
-            parts = [
-                f"标准编码: {item.canonical_code or '（未识别）'}",
-                f"文件名 / 原始文本: {item.file_name or item.raw_text}",
-            ]
+            parts = [f"标准编码: {item.canonical_code or '（未识别）'}", f"文件名 / 原始文本: {item.file_name or item.raw_text}"]
             if item.tags:
                 parts.append(f"版本标签: {', '.join(item.tags)}")
             if item.source_name:
@@ -731,18 +770,10 @@ class OnlyInATableModel(_CoverageThemedModel):
             4: lambda it: (it.file_name or it.raw_text or "").lower(),
             5: lambda it: (it.source_name or it.source_type or "").lower(),
         }
-        _sort_with_persistent_indexes(
-            self, self._rows, keys.get(column, keys[0]), order == Qt.SortOrder.DescendingOrder
-        )
+        _sort_with_persistent_indexes(self, self._rows, keys.get(column, keys[0]), order == Qt.SortOrder.DescendingOrder)
 
 
-def build_ab_table_view(
-    model: Any,
-    widths: list[int],
-    *,
-    alternating: bool,
-    menu_callback: Any,
-) -> QTableView:
+def build_ab_table_view(model: Any, widths: list[int], *, alternating: bool, menu_callback: Any) -> QTableView:
     """Create a virtualized QTableView configured for Mode B results."""
     tv = QTableView()
     tv.setModel(model)
@@ -768,13 +799,7 @@ def build_ab_table_view(
 
 
 def load_ab_side_items(
-    ctx: Any,
-    payload: dict[str, Any],
-    *,
-    match_mode: str,
-    ignore_comp: bool,
-    comp_exts: set[str],
-    cancel_check: Any,
+    ctx: Any, payload: dict[str, Any], *, match_mode: str, ignore_comp: bool, comp_exts: set[str], cancel_check: Any,
 ) -> Optional[list[ParseResult]]:
     """Load and parse one side (DB / multi-file / pasted text) off the UI thread."""
     kind, source_name = payload["kind"], payload["source_name"]
@@ -783,7 +808,6 @@ def load_ab_side_items(
         if expected and str(ctx.db.db_path) != expected:
             return None
         return None if cancel_check() else database_records_to_parse_results(ctx.db)
-
     if kind == "files":
         all_items: list[ParseResult] = []
         for fpath in payload["file_paths"]:
@@ -796,39 +820,26 @@ def load_ab_side_items(
             if match_mode == "exact_line":
                 all_items.extend(
                     ParseResult(
-                        raw_text=sc.raw_text,
-                        file_name=sc.file_name or sc.raw_text,
-                        source_name=sc.source_name or p.name,
-                        source_type=sc.source_type,
-                        line_number=sc.line_number,
+                        raw_text=sc.raw_text, file_name=sc.file_name or sc.raw_text,
+                        source_name=sc.source_name or p.name, source_type=sc.source_type, line_number=sc.line_number,
                     )
-                    for sc in scanned
-                    if not (ignore_comp and sc.is_companion)
+                    for sc in scanned if not (ignore_comp and sc.is_companion)
                 )
             else:
                 parsed = ctx.parser.parse_items(
-                    scanned,
-                    ignore_companions=ignore_comp,
-                    companion_extensions=comp_exts,
-                    cancel_check=cancel_check,
+                    scanned, ignore_companions=ignore_comp, companion_extensions=comp_exts, cancel_check=cancel_check,
                 )
                 if cancel_check():
                     return None
                 all_items.extend(parsed)
         return all_items
-
     text = payload["text"]
     if match_mode == "exact_line":
         return [
-            ParseResult(
-                raw_text=ln, file_name=ln, source_name=source_name, source_type="paste", line_number=idx
-            )
-            for idx, ln in enumerate(text.splitlines(), start=1)
-            if ln.strip()
+            ParseResult(raw_text=ln, file_name=ln, source_name=source_name, source_type="paste", line_number=idx)
+            for idx, ln in enumerate(text.splitlines(), start=1) if ln.strip()
         ]
-    return ctx.parser.parse_text(
-        text, source_name=source_name, ignore_companions=ignore_comp, companion_extensions=comp_exts
-    )
+    return ctx.parser.parse_text(text, source_name=source_name, ignore_companions=ignore_comp, companion_extensions=comp_exts)
 
 
 class CoverageBannerWidget(QFrame):
@@ -838,39 +849,28 @@ class CoverageBannerWidget(QFrame):
         super().__init__(parent)
         self.setObjectName("CoverageBanner")
         self.setProperty("coverageState", "idle")
-
         b_layout = QVBoxLayout(self)
         b_layout.setContentsMargins(12, 8, 12, 8)
         b_layout.setSpacing(6)
-
         top_row = QHBoxLayout()
         top_row.setSpacing(8)
-
         self.lbl_percent = QLabel("--")
         self.lbl_percent.setObjectName("CoveragePercent")
         self.lbl_percent.setProperty("coverageLevel", "idle")
         top_row.addWidget(self.lbl_percent, 0, Qt.AlignmentFlag.AlignVCenter)
-
         self.lbl_verdict = QLabel("等待对比")
         self.lbl_verdict.setObjectName("CoverageVerdict")
         self.lbl_verdict.setWordWrap(True)
         self.lbl_verdict.setMinimumWidth(0)
         self.lbl_verdict.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         top_row.addWidget(self.lbl_verdict, 1, Qt.AlignmentFlag.AlignVCenter)
-
-        self.stat_b_total = self._make_pill("目标", "0", tone="true")
-        self.stat_b_matched = self._make_pill("已包含", "0", tone="success")
-        self.stat_b_missing = self._make_pill("缺失", "0", tone="danger")
-        self.stat_a_only = self._make_pill("仅A", "0", tone="accent")
-        for frame, _ in (
-            self.stat_b_total,
-            self.stat_b_matched,
-            self.stat_b_missing,
-            self.stat_a_only,
-        ):
+        self.stat_b_total, self.stat_b_matched, self.stat_b_missing, self.stat_a_only = (
+            self._make_pill(t, "0", tone=tn)
+            for t, tn in (("目标", "true"), ("已包含", "success"), ("缺失", "danger"), ("仅A", "accent"))
+        )
+        for frame, _ in (self.stat_b_total, self.stat_b_matched, self.stat_b_missing, self.stat_a_only):
             top_row.addWidget(frame, 0, Qt.AlignmentFlag.AlignVCenter)
         b_layout.addLayout(top_row)
-
         self.coverage_bar = QProgressBar()
         self.coverage_bar.setObjectName("CoverageBar")
         self.coverage_bar.setProperty("coverageLevel", "idle")
@@ -890,35 +890,26 @@ class CoverageBannerWidget(QFrame):
         fl.setSpacing(4)
         lbl_t = QLabel(title)
         lbl_t.setProperty("coverageStatTitle", True)
-        fl.addWidget(lbl_t)
         lbl_v = QLabel(initial_val)
         lbl_v.setProperty("coverageStatValue", tone)
+        fl.addWidget(lbl_t)
         fl.addWidget(lbl_v)
         return frame, lbl_v
 
     def update_from_result(self, result: CompareResult) -> None:
-        rate, total_b, hit_b, missing_b = (
-            result.coverage_rate,
-            result.unique_b_count,
-            result.hit_b_count,
-            result.missing_b_count,
-        )
+        rate, total_b, hit_b, missing_b = result.coverage_rate, result.unique_b_count, result.hit_b_count, result.missing_b_count
         if total_b <= 0:
-            level, state, pct_text, bar_val = "idle", "idle", "0.0%", 0
-            verdict = "未识别有效比对项"
+            level, state, pct_text, bar_val, verdict = "idle", "idle", "0.0%", 0, "未识别有效比对项"
         elif result.is_fully_covered:
             level, state, pct_text, bar_val = "full", "full", "100.0%", 1000
             verdict = f"已全部包含 · {hit_b:,}/{total_b:,}"
-            if result.unrecognized_b:
-                verdict += f" · 未识别 {len(result.unrecognized_b):,}"
         else:
             state = "partial"
             level = "high" if rate >= 70.0 else ("mid" if rate >= 30.0 else "low")
             verdict = f"已包含 {hit_b:,}/{total_b:,} · 缺失 {missing_b:,}"
-            if result.unrecognized_b:
-                verdict += f" · 未识别 {len(result.unrecognized_b):,}"
             pct_text, bar_val = f"{rate:.1f}%", max(0, min(1000, int(round(rate * 10))))
-
+        if total_b > 0 and result.unrecognized_b:
+            verdict += f" · 未识别 {len(result.unrecognized_b):,}"
         self.lbl_verdict.setText(verdict)
         self.lbl_verdict.setToolTip(verdict)
         self.lbl_verdict.setProperty("coverageState", state)
@@ -928,20 +919,9 @@ class CoverageBannerWidget(QFrame):
         self.coverage_bar.setValue(bar_val)
         self.coverage_bar.setProperty("coverageLevel", level)
         self.repolish_all()
-
-        self.stat_b_total[1].setText(f"{total_b:,}")
-        self.stat_b_matched[1].setText(f"{hit_b:,}")
-        self.stat_b_missing[1].setText(f"{missing_b:,}")
-        self.stat_a_only[1].setText(f"{len(result.only_in_a):,}")
+        for (_, lbl), v in zip((self.stat_b_total, self.stat_b_matched, self.stat_b_missing, self.stat_a_only), (total_b, hit_b, missing_b, len(result.only_in_a))):
+            lbl.setText(f"{v:,}")
 
     def repolish_all(self) -> None:
-        for w in (self, self.lbl_verdict, self.lbl_percent, self.coverage_bar):
+        for w in (self, self.lbl_verdict, self.lbl_percent, self.coverage_bar, *(x for p in (self.stat_b_total, self.stat_b_matched, self.stat_b_missing, self.stat_a_only) for x in p)):
             _repolish(w)
-        for frame, lbl_v in (
-            self.stat_b_total,
-            self.stat_b_matched,
-            self.stat_b_missing,
-            self.stat_a_only,
-        ):
-            _repolish(frame)
-            _repolish(lbl_v)
