@@ -418,6 +418,14 @@ def main(argv: Optional[list[str]] = None) -> int:
     _configure_crash_logging(cfg_mgr.data_dir)
 
     effective_theme = args.theme if args.theme in ("light", "dark") else cfg_mgr.config.theme
+    try:
+        from src.ui import theme as _theme_mod
+
+        set_appearance_fn = getattr(_theme_mod, "set_active_appearance", None)
+        if callable(set_appearance_fn):
+            set_appearance_fn(cfg_mgr.config.ui_preset, cfg_mgr.config.table_density)
+    except Exception:
+        pass
     _sync_global_craft_theme(effective_theme)
     app.setStyleSheet(build_stylesheet(effective_theme))
 
@@ -446,6 +454,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         _sync_global_craft_theme(ctx.config.theme)
         ctx.theme_changed.connect(_sync_global_craft_theme)
         window = MainWindow(ctx)
+        app.aboutToQuit.connect(window.shutdown)
         window.show()
 
         return app.exec()

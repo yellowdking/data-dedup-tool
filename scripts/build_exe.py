@@ -128,30 +128,36 @@ def main(argv: Optional[list[str]] = None) -> int:
     ensure_icon()
 
     version_str = read_project_version(PROJECT_ROOT)
-    write_version_info_file(
-        output_path=VERSION_INFO_FILE,
-        version_str=version_str,
-        project_root=PROJECT_ROOT,
-    )
-    print(f"Prepared PE VersionInfo ({version_str}): {VERSION_INFO_FILE}")
-
     build_dir = PROJECT_ROOT / "build"
     if build_dir.exists():
         shutil.rmtree(build_dir, ignore_errors=True)
 
-    cmd = [
-        sys.executable,
-        "-m",
-        "PyInstaller",
-        "--clean",
-        "--noconfirm",
-        str(SPEC_FILE),
-    ]
-    print("Running:", " ".join(cmd))
-    result = subprocess.run(cmd, cwd=str(PROJECT_ROOT), env=_utf8_env())
-    if result.returncode != 0:
-        print(f"PyInstaller failed with exit code {result.returncode}", file=sys.stderr)
-        return result.returncode
+    try:
+        write_version_info_file(
+            output_path=VERSION_INFO_FILE,
+            version_str=version_str,
+            project_root=PROJECT_ROOT,
+        )
+        print(f"Prepared PE VersionInfo ({version_str}): {VERSION_INFO_FILE}")
+
+        cmd = [
+            sys.executable,
+            "-m",
+            "PyInstaller",
+            "--clean",
+            "--noconfirm",
+            str(SPEC_FILE),
+        ]
+        print("Running:", " ".join(cmd))
+        result = subprocess.run(cmd, cwd=str(PROJECT_ROOT), env=_utf8_env())
+        if result.returncode != 0:
+            print(f"PyInstaller failed with exit code {result.returncode}", file=sys.stderr)
+            return result.returncode
+    finally:
+        try:
+            VERSION_INFO_FILE.unlink(missing_ok=True)
+        except OSError:
+            pass
 
     if not DIST_ASCII_EXE.exists():
         print(f"Error: expected output executable not found at {DIST_ASCII_EXE}", file=sys.stderr)

@@ -17,11 +17,13 @@ class AppContext(QObject):
     """Central service container shared across all views."""
 
     data_changed = Signal()
+    db_about_to_switch = Signal()
     db_switched = Signal(str)
     rules_changed = Signal()
     settings_changed = Signal()
     table_layouts_reset = Signal()
     theme_changed = Signal(str)
+    appearance_changed = Signal()
     toast_requested = Signal(str, str)  # (message, level)
     status_message = Signal(str)
 
@@ -58,6 +60,7 @@ class AppContext(QObject):
 
     def switch_database(self, db_path: str | Path) -> Path:
         target = Path(db_path).resolve()
+        self.db_about_to_switch.emit()
         self.db.switch_database(target)
         self.config_manager.add_recent_db(target, set_current=True)
         self.config_manager.save()
@@ -67,6 +70,7 @@ class AppContext(QObject):
 
     def create_database(self, db_path: str | Path, overwrite: bool = False) -> Path:
         target = Path(db_path).resolve()
+        self.db_about_to_switch.emit()
         self.db.create_database(target, overwrite=overwrite)
         self.config_manager.add_recent_db(target, set_current=True)
         self.config_manager.save()
@@ -80,10 +84,37 @@ class AppContext(QObject):
 
     def set_theme(self, theme: str) -> None:
         normalized = "dark" if theme == "dark" else "light"
-        if self.config.theme != normalized:
+        changed = self.config.theme != normalized
+        if changed:
             self.config.theme = normalized
             self.config_manager.save()
         self.theme_changed.emit(normalized)
+        if changed:
+            self.appearance_changed.emit()
+
+    def set_ui_preset(self, preset: str) -> None:
+        """Persist and broadcast UI preset changes (``linear`` | ``fluent``)."""
+        normalized = "fluent" if str(preset).strip().lower() == "fluent" else "linear"
+        if self.config.ui_preset != normalized:
+            self.config.ui_preset = normalized
+            self.config_manager.save()
+            self.appearance_changed.emit()
+
+    def set_table_density(self, density: str) -> None:
+        """Persist and broadcast table density changes (``comfortable`` | ``compact``)."""
+        normalized = (
+            "compact" if str(density).strip().lower() == "compact" else "comfortable"
+        )
+        if self.config.table_density != normalized:
+            self.config.table_density = normalized
+            self.config_manager.save()
+            self.appearance_changed.emit()
+
+    def undo_batch(self, batch_id: int) -> int:
+        """Delete all records belonging to ``batch_id`` and notify all views."""
+        deleted = self.db.delete_by_batch(batch_id)
+        self.data_changed.emit()
+        return deleted
 
     def get_companion_extensions(self, respect_global_toggle: bool = True) -> set[str]:
         """Return configured companion extensions as a normalized lowercase set.

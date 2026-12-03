@@ -73,6 +73,59 @@ CREATE INDEX IF NOT EXISTS idx_records_code_part
     ON records(canonical_code, part);
 """
 
+_FTS5_DDL = """
+CREATE VIRTUAL TABLE IF NOT EXISTS records_fts USING fts5(
+    canonical_code,
+    raw_code,
+    file_name,
+    raw_text,
+    full_path,
+    source_name,
+    tags,
+    note,
+    content='records',
+    content_rowid='id',
+    tokenize='trigram'
+);
+
+CREATE TRIGGER IF NOT EXISTS records_ai AFTER INSERT ON records BEGIN
+    INSERT INTO records_fts(
+        rowid, canonical_code, raw_code, file_name, raw_text,
+        full_path, source_name, tags, note
+    ) VALUES (
+        new.id, new.canonical_code, new.raw_code, new.file_name, new.raw_text,
+        new.full_path, new.source_name, new.tags, new.note
+    );
+END;
+
+CREATE TRIGGER IF NOT EXISTS records_ad AFTER DELETE ON records BEGIN
+    INSERT INTO records_fts(
+        records_fts, rowid, canonical_code, raw_code, file_name, raw_text,
+        full_path, source_name, tags, note
+    ) VALUES (
+        'delete', old.id, old.canonical_code, old.raw_code, old.file_name, old.raw_text,
+        old.full_path, old.source_name, old.tags, old.note
+    );
+END;
+
+CREATE TRIGGER IF NOT EXISTS records_au AFTER UPDATE ON records BEGIN
+    INSERT INTO records_fts(
+        records_fts, rowid, canonical_code, raw_code, file_name, raw_text,
+        full_path, source_name, tags, note
+    ) VALUES (
+        'delete', old.id, old.canonical_code, old.raw_code, old.file_name, old.raw_text,
+        old.full_path, old.source_name, old.tags, old.note
+    );
+    INSERT INTO records_fts(
+        rowid, canonical_code, raw_code, file_name, raw_text,
+        full_path, source_name, tags, note
+    ) VALUES (
+        new.id, new.canonical_code, new.raw_code, new.file_name, new.raw_text,
+        new.full_path, new.source_name, new.tags, new.note
+    );
+END;
+"""
+
 
 class DatabaseError(Exception):
     """User-friendly database operation error."""

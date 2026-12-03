@@ -8,6 +8,7 @@ PyInstaller frozen-bundle path resolution.
 from __future__ import annotations
 
 import json
+import math
 import os
 import sys
 import tempfile
@@ -23,6 +24,8 @@ APP_DIR_NAME = "DataDedupTool"
 DEFAULT_COMPANION_EXTENSIONS: List[str] = list(DEFAULT_COMPANION_EXTENSIONS_LIST)
 
 _VALID_THEMES = {"light", "dark", "system"}
+_VALID_UI_PRESETS = {"linear", "fluent"}
+_VALID_TABLE_DENSITIES = {"comfortable", "compact"}
 _VALID_DUPLICATES_VIEW_MODES = {"flat", "grouped"}
 _VALID_DEDUP_STRATEGIES = {
     "keep_earliest",
@@ -138,13 +141,15 @@ def _safe_int(
     min_val: Optional[int] = None,
     max_val: Optional[int] = None,
 ) -> int:
-    """Safely parse an integer field, rejecting booleans and invalid values."""
+    """Safely parse an integer field, rejecting booleans and non-finite values."""
     if value is None or isinstance(value, bool):
+        parsed = default
+    elif isinstance(value, float) and not math.isfinite(value):
         parsed = default
     else:
         try:
             parsed = int(value)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             parsed = default
     if min_val is not None and parsed < min_val:
         parsed = min_val
@@ -154,11 +159,16 @@ def _safe_int(
 
 
 def _safe_opt_int(value: Any) -> Optional[int]:
-    """Safely parse an optional integer (rejects bools and non-int types)."""
+    """Safely parse an optional integer (rejects bools, non-finite, and non-int types)."""
     if isinstance(value, bool) or value is None:
         return None
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
     if isinstance(value, int):
-        return value
+        try:
+            return int(value)
+        except (TypeError, ValueError, OverflowError):
+            return None
     return None
 
 
@@ -166,8 +176,13 @@ def _safe_bool(value: Any, default: bool) -> bool:
     """Safely parse a boolean field with sensible string/numeric handling."""
     if isinstance(value, bool):
         return value
+    if isinstance(value, float) and not math.isfinite(value):
+        return default
     if isinstance(value, (int, float)):
-        return bool(value)
+        try:
+            return bool(value)
+        except (TypeError, ValueError, OverflowError):
+            return default
     if isinstance(value, str):
         low = value.strip().lower()
         if low in ("true", "1", "yes", "on"):
@@ -229,9 +244,11 @@ class TableLayoutState:
                 key = raw_key.strip()
                 if not key or raw_val is None or isinstance(raw_val, bool):
                     continue
+                if isinstance(raw_val, float) and not math.isfinite(raw_val):
+                    continue
                 try:
                     width = int(raw_val)
-                except (TypeError, ValueError):
+                except (TypeError, ValueError, OverflowError):
                     continue
                 widths[key] = max(_TABLE_COL_MIN_WIDTH, min(_TABLE_COL_MAX_WIDTH, width))
 
@@ -279,6 +296,8 @@ class AppConfig:
     recent_db_paths: List[str] = field(default_factory=list)
     max_recent_dbs: int = 10
     theme: str = "light"
+    ui_preset: str = "linear"
+    table_density: str = "comfortable"
     ignore_companion_files: bool = True
     companion_extensions: List[str] = field(
         default_factory=lambda: list(DEFAULT_COMPANION_EXTENSIONS)
@@ -306,6 +325,12 @@ class AppConfig:
 
         raw_theme = _safe_str(data.get("theme"), "light").lower()
         theme = raw_theme if raw_theme in _VALID_THEMES else "light"
+
+        raw_preset = _safe_str(data.get("ui_preset"), "linear").lower()
+        ui_preset = raw_preset if raw_preset in _VALID_UI_PRESETS else "linear"
+
+        raw_density = _safe_str(data.get("table_density"), "comfortable").lower()
+        table_density = raw_density if raw_density in _VALID_TABLE_DENSITIES else "comfortable"
 
         raw_exts = data.get("companion_extensions")
         if isinstance(raw_exts, list):
@@ -365,6 +390,8 @@ class AppConfig:
             recent_db_paths=recent[:max_recent],
             max_recent_dbs=max_recent,
             theme=theme,
+            ui_preset=ui_preset,
+            table_density=table_density,
             ignore_companion_files=_safe_bool(data.get("ignore_companion_files"), True),
             companion_extensions=normalized_exts,
             custom_rules_path=_safe_str(data.get("custom_rules_path"), ""),

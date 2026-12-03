@@ -17,6 +17,7 @@ from .database_backup import (
     SCHEMA_VERSION,
     DatabaseBackupMixin,
     DatabaseError,
+    _FTS5_DDL,
     _SCHEMA_DDL,
     _SQLITE_BUSY_TIMEOUT_MS,
 )
@@ -107,6 +108,7 @@ class DatabaseRepository(DatabaseBackupMixin):
         self._backup_keep_count = max(1, int(backup_keep_count))
         self._db_path: str = ""
         self._conn: Optional[sqlite3.Connection] = None
+        self._fts5_available: bool = False
         self.open(db_path)
 
     @property
@@ -233,12 +235,33 @@ class DatabaseRepository(DatabaseBackupMixin):
                         "请升级程序后再打开该数据库。"
                     )
 
+        had_fts = (
+            conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'records_fts'"
+            ).fetchone()
+            is not None
+        )
         conn.executescript(_SCHEMA_DDL)
         with conn:
             conn.execute(
                 "INSERT OR REPLACE INTO schema_meta(key, value) VALUES (?, ?)",
                 ("schema_version", SCHEMA_VERSION),
             )
+        self._fts5_available = False
+        try:
+            conn.executescript(_FTS5_DDL)
+            if not had_fts:
+                has_records = (
+                    conn.execute("SELECT 1 FROM records LIMIT 1").fetchone() is not None
+                )
+                if has_records:
+                    with conn:
+                        conn.execute(
+                            "INSERT INTO records_fts(records_fts) VALUES('rebuild')"
+                        )
+            self._fts5_available = True
+        except sqlite3.OperationalError:
+            self._fts5_available = False
 
     @staticmethod
     def _row_to_record(row: sqlite3.Row) -> DataRecord:
@@ -690,21 +713,29 @@ class DatabaseRepository(DatabaseBackupMixin):
         clauses: List[str] = []
         params: List[object] = []
 
-        if search and search.strip():
-            like_val = f"%{_escape_like(search.strip())}%"
-            clauses.append(
-                "("
-                "r.canonical_code LIKE ? ESCAPE '\\' OR "
-                "r.raw_code LIKE ? ESCAPE '\\' OR "
-                "r.file_name LIKE ? ESCAPE '\\' OR "
-                "r.raw_text LIKE ? ESCAPE '\\' OR "
-                "r.full_path LIKE ? ESCAPE '\\' OR "
-                "r.source_name LIKE ? ESCAPE '\\' OR "
-                "r.tags LIKE ? ESCAPE '\\' OR "
-                "r.note LIKE ? ESCAPE '\\'"
-                ")"
-            )
-            params.extend([like_val] * 8)
+        q = (search or "").replace("\x00", "").strip()
+        if q:
+            if self._fts5_available and len(q) >= 3:
+                fts_query = '"' + q.replace('"', '""') + '"'
+                clauses.append(
+                    "r.id IN (SELECT rowid FROM records_fts WHERE records_fts MATCH ?)"
+                )
+                params.append(fts_query)
+            else:
+                like_val = f"%{_escape_like(q)}%"
+                clauses.append(
+                    "("
+                    "r.canonical_code LIKE ? ESCAPE '\\' OR "
+                    "r.raw_code LIKE ? ESCAPE '\\' OR "
+                    "r.file_name LIKE ? ESCAPE '\\' OR "
+                    "r.raw_text LIKE ? ESCAPE '\\' OR "
+                    "r.full_path LIKE ? ESCAPE '\\' OR "
+                    "r.source_name LIKE ? ESCAPE '\\' OR "
+                    "r.tags LIKE ? ESCAPE '\\' OR "
+                    "r.note LIKE ? ESCAPE '\\'"
+                    ")"
+                )
+                params.extend([like_val] * 8)
 
         if prefix and prefix.strip():
             clauses.append("r.prefix = ?")
@@ -853,6 +884,34 @@ class DatabaseRepository(DatabaseBackupMixin):
                 """
             ).fetchall()
             return {str(r["canonical_code"]): int(r["cnt"]) for r in rows}
+
+    def get_code_counts_for_codes(self, codes: Iterable[str]) -> Dict[str, int]:
+        """Return ``{canonical_code: total_db_count}`` for the requested codes."""
+        unique_codes = list(
+            dict.fromkeys(
+                str(c).strip().upper() for c in codes if c and str(c).strip()
+            )
+        )
+        if not unique_codes:
+            return {}
+        with self._lock:
+            conn = self._require_conn()
+            counts: Dict[str, int] = {}
+            for i in range(0, len(unique_codes), _SQLITE_PARAM_CHUNK):
+                chunk = unique_codes[i : i + _SQLITE_PARAM_CHUNK]
+                placeholders = ",".join("?" for _ in chunk)
+                rows = conn.execute(
+                    f"""
+                    SELECT canonical_code, COUNT(*) AS cnt
+                    FROM records
+                    WHERE canonical_code IN ({placeholders})
+                    GROUP BY canonical_code
+                    """,
+                    chunk,
+                ).fetchall()
+                for row in rows:
+                    counts[str(row["canonical_code"])] = int(row["cnt"])
+            return counts
 
     def get_distinct_prefixes(self) -> List[str]:
         with self._lock:
