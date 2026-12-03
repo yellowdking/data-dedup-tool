@@ -5,6 +5,7 @@ from __future__ import annotations
 import dataclasses
 import inspect
 from pathlib import Path
+import threading
 from typing import Any, Optional
 
 from PySide6.QtCore import QModelIndex, QSize, Qt
@@ -13,6 +14,7 @@ from PySide6.QtWidgets import (
     QComboBox,
     QDialog,
     QFrame,
+    QGridLayout,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -37,9 +39,12 @@ from src.core.table_engine import (
 )
 from src.ui.table_header import ColumnSpec
 from src.ui.tables_widgets import (
+    _ElidedLabel,
     _PerTableKeyDialog,
+    _call_with_cancel,
     _format_row_summary,
     _set_leading_search_icon,
+    _sync_dynamic_header,
 )
 from src.ui.widgets import EmptyStateWidget, ScrollableDetailDialog
 
@@ -71,83 +76,37 @@ class TablesMergeTabMixin:
         cfg_layout.setContentsMargins(12, 9, 12, 9)
         cfg_layout.setSpacing(7)
 
-        # Row 1: Merge mode + alignment / join controls + cancel + primary CTA
+        # Row 1: Merge mode + align mode + 列管理 + primary CTA (fits <= 410px)
         r1 = QHBoxLayout()
-        r1.setSpacing(7)
-
-        lbl_mode = QLabel("模式：")
-        lbl_mode.setProperty("role", "section")
-        r1.addWidget(lbl_mode)
+        r1.setSpacing(6)
 
         self._merge_mode_combo = QComboBox()
         self._merge_mode_combo.addItem("纵向合并去重", "union_dedup")
-        self._merge_mode_combo.addItem("纵向追加合并", "union_all")
+        self._merge_mode_combo.addItem("纵向追加", "union_all")
         self._merge_mode_combo.addItem("横向拼接", "join")
-        self._merge_mode_combo.setMinimumWidth(112)
+        self._merge_mode_combo.setMinimumWidth(98)
         self._merge_mode_combo.currentIndexChanged.connect(self._on_merge_mode_changed)
         r1.addWidget(self._merge_mode_combo)
 
-        self._merge_align_lbl = QLabel("对齐：")
+        self._merge_align_lbl = QLabel("对齐")
         self._merge_align_lbl.setProperty("role", "subtitle")
-        r1.addWidget(self._merge_align_lbl)
-
+        self._merge_align_lbl.setVisible(False)  # keep attribute for compatibility; combo text is self-explanatory
         self._merge_align_combo = QComboBox()
-        self._merge_align_combo.addItem("按列名智能对齐", "by_header")
-        self._merge_align_combo.addItem("按列位置对齐", "by_position")
-        self._merge_align_combo.setMinimumWidth(118)
+        self._merge_align_combo.addItem("按列名对齐", "by_header")
+        self._merge_align_combo.addItem("按位置对齐", "by_position")
+        self._merge_align_combo.setMinimumWidth(92)
         r1.addWidget(self._merge_align_combo)
-
-        self._merge_join_lbl = QLabel("连接：")
-        self._merge_join_lbl.setProperty("role", "subtitle")
-        r1.addWidget(self._merge_join_lbl)
-
-        self._merge_join_combo = QComboBox()
-        self._merge_join_combo.addItem("左连接", "left")
-        self._merge_join_combo.addItem("内连接", "inner")
-        self._merge_join_combo.addItem("全外连", "outer")
-        self._merge_join_combo.setMinimumWidth(78)
-        r1.addWidget(self._merge_join_combo)
-
-        self._merge_join_match_combo = QComboBox()
-        self._merge_join_match_combo.addItem("全部匹配", "all")
-        self._merge_join_match_combo.addItem("仅首条匹配", "first")
-        self._merge_join_match_combo.setToolTip("当右表存在重复键时，选择保留全部匹配或仅取首条匹配")
-        self._merge_join_match_combo.setMinimumWidth(92)
-        r1.addWidget(self._merge_join_match_combo)
-
-        self._merge_primary_lbl = QLabel("主表：")
-        self._merge_primary_lbl.setProperty("role", "subtitle")
-        r1.addWidget(self._merge_primary_lbl)
-
-        self._merge_primary_combo = QComboBox()
-        self._merge_primary_combo.setMinimumWidth(96)
-        self._merge_primary_combo.setMaximumWidth(155)
-        r1.addWidget(self._merge_primary_combo)
 
         self._btn_merge_cols = QPushButton("列管理")
         self._btn_merge_cols.setProperty("compact", True)
-        self._btn_merge_cols.setToolTip("管理当前选中表的列名与列筛选，合并前快速对齐不一致列名")
+        self._btn_merge_cols.setToolTip("列管理")
         self._btn_merge_cols.clicked.connect(lambda: self._open_column_manager(self.active_table()))
         r1.addWidget(self._btn_merge_cols)
 
         r1.addStretch()
 
-        self._merge_progress = QProgressBar()
-        self._merge_progress.setFixedWidth(64)
-        self._merge_progress.setFixedHeight(12)
-        self._merge_progress.setTextVisible(False)
-        self._merge_progress.setVisible(False)
-        r1.addWidget(self._merge_progress)
-
-        self._btn_cancel_merge = QPushButton("取消")
-        self._btn_cancel_merge.setProperty("compact", True)
-        self._btn_cancel_merge.setProperty("variant", "danger-outline")
-        self._btn_cancel_merge.setVisible(False)
-        self._btn_cancel_merge.clicked.connect(self._cancel_merge)
-        r1.addWidget(self._btn_cancel_merge)
-
         self._btn_run_merge = QPushButton("合并预览")
-        self._btn_run_merge.setToolTip("执行表格合并并生成预览")
+        self._btn_run_merge.setToolTip("合并预览")
         self._btn_run_merge.setProperty("variant", "primary")
         self._btn_run_merge.setProperty("compact", True)
         self._btn_run_merge.setIconSize(QSize(14, 14))
@@ -156,124 +115,185 @@ class TablesMergeTabMixin:
         r1.addWidget(self._btn_run_merge)
         cfg_layout.addLayout(r1)
 
-        # Row 2: Dedup/Join key mode + key column + keep strategy
+        # Dedicated join options row (visible only in join mode)
+        self._merge_join_row_widget = QWidget()
+        rj = QHBoxLayout(self._merge_join_row_widget)
+        rj.setContentsMargins(0, 0, 0, 0)
+        rj.setSpacing(6)
+
+        self._merge_join_lbl = QLabel("连接：")
+        self._merge_join_lbl.setProperty("role", "subtitle")
+        rj.addWidget(self._merge_join_lbl)
+
+        self._merge_join_combo = QComboBox()
+        self._merge_join_combo.addItem("左连接", "left")
+        self._merge_join_combo.addItem("内连接", "inner")
+        self._merge_join_combo.addItem("全外连", "outer")
+        self._merge_join_combo.setMinimumWidth(68)
+        rj.addWidget(self._merge_join_combo)
+
+        self._merge_join_match_combo = QComboBox()
+        self._merge_join_match_combo.addItem("全部匹配", "all")
+        self._merge_join_match_combo.addItem("仅首条", "first")
+        self._merge_join_match_combo.setMinimumWidth(78)
+        rj.addWidget(self._merge_join_match_combo)
+
+        self._merge_primary_lbl = QLabel("主表：")
+        self._merge_primary_lbl.setProperty("role", "subtitle")
+        rj.addWidget(self._merge_primary_lbl)
+
+        self._merge_primary_combo = QComboBox()
+        self._merge_primary_combo.setMinimumWidth(80)
+        rj.addWidget(self._merge_primary_combo, 1)
+        cfg_layout.addWidget(self._merge_join_row_widget)
+
+        # Progress + cancel row (visible only while merging)
+        self._merge_prog_widget = QWidget()
+        rp = QHBoxLayout(self._merge_prog_widget)
+        rp.setContentsMargins(0, 0, 0, 0)
+        rp.setSpacing(6)
+        self._merge_progress = QProgressBar()
+        self._merge_progress.setFixedHeight(10)
+        self._merge_progress.setTextVisible(False)
+        self._merge_progress.setVisible(False)
+        rp.addWidget(self._merge_progress, 1)
+        self._btn_cancel_merge = QPushButton("取消")
+        self._btn_cancel_merge.setProperty("compact", True)
+        self._btn_cancel_merge.setProperty("variant", "danger-outline")
+        self._btn_cancel_merge.setVisible(False)
+        self._btn_cancel_merge.clicked.connect(self._cancel_merge)
+        rp.addWidget(self._btn_cancel_merge)
+        self._merge_prog_widget.setVisible(False)
+        cfg_layout.addWidget(self._merge_prog_widget)
+
+        # Row 2: Dedup/Join key mode + keep strategy (split into 2 compact rows)
         self._merge_row2_widget = QWidget()
-        r2 = QHBoxLayout(self._merge_row2_widget)
-        r2.setContentsMargins(0, 0, 0, 0)
-        r2.setSpacing(7)
+        r2_vbox = QVBoxLayout(self._merge_row2_widget)
+        r2_vbox.setContentsMargins(0, 0, 0, 0)
+        r2_vbox.setSpacing(6)
+
+        r2a = QHBoxLayout()
+        r2a.setContentsMargins(0, 0, 0, 0)
+        r2a.setSpacing(6)
 
         lbl_dm = QLabel("依据：")
         lbl_dm.setProperty("role", "subtitle")
-        r2.addWidget(lbl_dm)
+        r2a.addWidget(lbl_dm)
 
         self._merge_dedup_mode_combo = QComboBox()
-        self._merge_dedup_mode_combo.addItem("智能编码模式", "smart_code")
-        self._merge_dedup_mode_combo.addItem("通用列值模式", "column_value")
-        self._merge_dedup_mode_combo.setMinimumWidth(112)
+        self._merge_dedup_mode_combo.addItem("智能编码", "smart_code")
+        self._merge_dedup_mode_combo.addItem("按列比对", "column_value")
+        self._merge_dedup_mode_combo.setMinimumWidth(88)
         self._merge_dedup_mode_combo.currentIndexChanged.connect(self._on_merge_mode_changed)
-        r2.addWidget(self._merge_dedup_mode_combo)
+        r2a.addWidget(self._merge_dedup_mode_combo)
+
+        self._merge_keep_lbl = QLabel("保留：")
+        self._merge_keep_lbl.setProperty("role", "subtitle")
+        r2a.addWidget(self._merge_keep_lbl)
+
+        self._merge_keep_combo = QComboBox()
+        self._merge_keep_combo.setMinimumWidth(104)
+        self._refresh_merge_keep_strategies()
+        r2a.addWidget(self._merge_keep_combo, 1)
+        r2_vbox.addLayout(r2a)
+
+        self._merge_key_row_widget = QWidget()
+        r2b = QHBoxLayout(self._merge_key_row_widget)
+        r2b.setContentsMargins(0, 0, 0, 0)
+        r2b.setSpacing(6)
 
         self._merge_col_lbl = QLabel("关键列：")
         self._merge_col_lbl.setProperty("role", "subtitle")
-        r2.addWidget(self._merge_col_lbl)
+        r2b.addWidget(self._merge_col_lbl)
 
         self._merge_col_combo = QComboBox()
-        self._merge_col_combo.setMinimumWidth(105)
-        self._merge_col_combo.setMaximumWidth(155)
-        r2.addWidget(self._merge_col_combo)
+        self._merge_col_combo.setMinimumWidth(90)
+        r2b.addWidget(self._merge_col_combo, 1)
 
         self._btn_merge_per_table = QPushButton("按表指定")
         self._btn_merge_per_table.setProperty("compact", True)
-        self._btn_merge_per_table.setToolTip("为不同表分别配置有序关键列或组合多列键")
         self._btn_merge_per_table.clicked.connect(self._open_merge_key_dialog)
-        r2.addWidget(self._btn_merge_per_table)
+        r2b.addWidget(self._btn_merge_per_table)
 
-        self._merge_custom_key_badge = QLabel("已覆盖下拉框")
+        self._merge_custom_key_badge = QLabel("已自定义")
         self._merge_custom_key_badge.setProperty("badge", "warning")
-        self._merge_custom_key_badge.setToolTip("已启用按表自定义关键列配置，将优先于左侧统一关键列下拉框")
         self._merge_custom_key_badge.setVisible(False)
-        r2.addWidget(self._merge_custom_key_badge)
+        r2b.addWidget(self._merge_custom_key_badge)
 
-        self._btn_merge_clear_keys = QPushButton("恢复默认")
+        self._btn_merge_clear_keys = QPushButton("重置")
         self._btn_merge_clear_keys.setProperty("compact", True)
         self._btn_merge_clear_keys.setProperty("variant", "ghost")
-        self._btn_merge_clear_keys.setToolTip("清除按表自定义关键列配置")
         self._btn_merge_clear_keys.setVisible(False)
         self._btn_merge_clear_keys.clicked.connect(self._clear_merge_custom_keys)
-        r2.addWidget(self._btn_merge_clear_keys)
+        r2b.addWidget(self._btn_merge_clear_keys)
+        r2_vbox.addWidget(self._merge_key_row_widget)
 
-        self._merge_keep_lbl = QLabel("保留策略：")
-        self._merge_keep_lbl.setProperty("role", "subtitle")
-        r2.addWidget(self._merge_keep_lbl)
-
-        self._merge_keep_combo = QComboBox()
-        self._merge_keep_combo.setMinimumWidth(150)
-        self._refresh_merge_keep_strategies()
-        r2.addWidget(self._merge_keep_combo)
-
-        r2.addStretch()
         cfg_layout.addWidget(self._merge_row2_widget)
 
-        # Row 3: Additional output column & normalization checkboxes
-        r3 = QHBoxLayout()
-        r3.setSpacing(12)
+        # Row 3: 2x3 compact grid for output columns & normalization options
+        r3_grid = QGridLayout()
+        r3_grid.setContentsMargins(0, 0, 0, 0)
+        r3_grid.setHorizontalSpacing(10)
+        r3_grid.setVerticalSpacing(4)
 
         self._chk_merge_add_source = QCheckBox("来源表列")
-        self._chk_merge_add_source.setToolTip("在合并结果中附加 _来源表 列")
         self._chk_merge_add_source.setChecked(True)
-        r3.addWidget(self._chk_merge_add_source)
+        r3_grid.addWidget(self._chk_merge_add_source, 0, 0)
 
         self._chk_merge_add_row_idx = QCheckBox("原行号列")
-        self._chk_merge_add_row_idx.setToolTip("在合并结果中附加 _原行号 列")
         self._chk_merge_add_row_idx.setChecked(False)
-        r3.addWidget(self._chk_merge_add_row_idx)
+        r3_grid.addWidget(self._chk_merge_add_row_idx, 0, 1)
 
         self._chk_merge_add_code = QCheckBox("提取编码列")
-        self._chk_merge_add_code.setToolTip("在合并结果中附加 _标准编码 列")
         self._chk_merge_add_code.setChecked(False)
-        r3.addWidget(self._chk_merge_add_code)
+        r3_grid.addWidget(self._chk_merge_add_code, 0, 2)
 
         self._chk_merge_ignore_case = QCheckBox("忽略大小写")
         self._chk_merge_ignore_case.setChecked(True)
-        r3.addWidget(self._chk_merge_ignore_case)
+        r3_grid.addWidget(self._chk_merge_ignore_case, 1, 0)
 
-        self._chk_merge_strip = QCheckBox("忽略首尾空格")
+        self._chk_merge_strip = QCheckBox("忽略空格")
         self._chk_merge_strip.setChecked(True)
-        r3.addWidget(self._chk_merge_strip)
+        r3_grid.addWidget(self._chk_merge_strip, 1, 1)
 
-        self._chk_merge_ignore_punct = QCheckBox("忽略标点符号")
+        self._chk_merge_ignore_punct = QCheckBox("忽略标点")
         self._chk_merge_ignore_punct.setChecked(False)
-        r3.addWidget(self._chk_merge_ignore_punct)
+        r3_grid.addWidget(self._chk_merge_ignore_punct, 1, 2)
+        r3_grid.setColumnStretch(3, 1)
 
-        r3.addStretch()
-        cfg_layout.addLayout(r3)
+        cfg_layout.addLayout(r3_grid)
         layout.addWidget(cfg_card)
 
-        # Preview stats & search bar
+        # Preview stats & search bar (2 compact rows: summary + count, then search + column menu)
+        mid_top = QHBoxLayout()
+        mid_top.setContentsMargins(2, 0, 2, 0)
+        mid_top.setSpacing(8)
+
+        self._merge_summary_lbl = _ElidedLabel("未生成合并预览")
+        self._merge_summary_lbl.setProperty("role", "subtitle")
+        mid_top.addWidget(self._merge_summary_lbl, 1)
+
+        self._merge_filter_lbl = QLabel("0 行")
+        self._merge_filter_lbl.setProperty("role", "muted")
+        mid_top.addWidget(self._merge_filter_lbl)
+        layout.addLayout(mid_top)
+
         mid_row = QHBoxLayout()
         mid_row.setContentsMargins(2, 0, 2, 0)
         mid_row.setSpacing(8)
 
-        self._merge_summary_lbl = QLabel("勾选左侧表格后点击「合并预览」（支持单表去重或多表合并）")
-        self._merge_summary_lbl.setProperty("role", "subtitle")
-        mid_row.addWidget(self._merge_summary_lbl, 1)
-
-        self._merge_filter_lbl = QLabel("0 行")
-        self._merge_filter_lbl.setProperty("role", "muted")
-        mid_row.addWidget(self._merge_filter_lbl)
-
         self._merge_search = QLineEdit()
-        self._merge_search.setPlaceholderText("筛选合并结果或被去重明细...")
+        self._merge_search.setPlaceholderText("搜索...")
         self._merge_search.setClearButtonEnabled(True)
-        self._merge_search.setMaximumWidth(240)
+        self._merge_search.setMinimumWidth(0)
         _set_leading_search_icon(self._merge_search, theme)
         self._merge_search.textChanged.connect(lambda _: self._merge_search_timer.start())
-        mid_row.addWidget(self._merge_search)
+        mid_row.addWidget(self._merge_search, 1)
 
         self._btn_merge_col_menu = QPushButton()
         self._btn_merge_col_menu.setProperty("iconOnly", True)
         self._btn_merge_col_menu.setIconSize(QSize(15, 15))
-        self._btn_merge_col_menu.setToolTip("自定义当前结果表显示列或恢复默认顺序")
+        self._btn_merge_col_menu.setToolTip("显示列设置")
         self._btn_merge_col_menu.clicked.connect(self._open_active_merge_col_menu)
         mid_row.addWidget(self._btn_merge_col_menu)
 
@@ -283,8 +303,8 @@ class TablesMergeTabMixin:
         self._merge_stack = QStackedWidget()
         self._merge_empty = EmptyStateWidget(
             "layers",
-            "准备执行表格合并",
-            "在左侧勾选表格并选择合并方式，点击上方「合并预览」查看合并表与去重明细",
+            "暂无合并结果",
+            "",
             theme=theme,
             parent=self,
         )
@@ -305,8 +325,8 @@ class TablesMergeTabMixin:
         )
         self._tv_merge_dropped.doubleClicked.connect(self._on_merge_dropped_double_clicked)
 
-        self._merge_preview_tabs.addTab(self._tv_merge_result, "合并结果表 (0 行)")
-        self._merge_preview_tabs.addTab(self._tv_merge_dropped, "被去重明细 (0)")
+        self._merge_preview_tabs.addTab(self._tv_merge_result, "合并结果 (0 行)")
+        self._merge_preview_tabs.addTab(self._tv_merge_dropped, "去重明细 (0)")
         self._merge_preview_tabs.currentChanged.connect(lambda _: self._apply_merge_filter())
 
         self._merge_stack.addWidget(self._merge_preview_tabs)
@@ -319,7 +339,7 @@ class TablesMergeTabMixin:
         export_bar.setSpacing(8)
 
         self._btn_merge_export = QPushButton("导出  ")
-        self._btn_merge_export.setToolTip("导出合并结果表为 Excel / Word / CSV / TXT")
+        self._btn_merge_export.setToolTip("导出合并结果")
         self._btn_merge_export.setProperty("compact", True)
         self._btn_merge_export.setIconSize(QSize(14, 14))
         self._btn_merge_export.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -336,7 +356,7 @@ class TablesMergeTabMixin:
         export_bar.addWidget(self._btn_merge_export)
 
         self._btn_merge_add_workspace = QPushButton("加入工作台")
-        self._btn_merge_add_workspace.setToolTip("将合并结果作为新表加入左侧数据源列表")
+        self._btn_merge_add_workspace.setToolTip("加入左侧数据源列表")
         self._btn_merge_add_workspace.setProperty("compact", True)
         self._btn_merge_add_workspace.setIconSize(QSize(14, 14))
         self._btn_merge_add_workspace.setEnabled(False)
@@ -352,8 +372,8 @@ class TablesMergeTabMixin:
         self._db_import_progress.setVisible(False)
         export_bar.addWidget(self._db_import_progress)
 
-        self._btn_merge_write_db = QPushButton("写入数据总库")
-        self._btn_merge_write_db.setToolTip("后台解析标准编码并写入当前 SQLite 数据总库")
+        self._btn_merge_write_db = QPushButton("写入总库")
+        self._btn_merge_write_db.setToolTip("写入当前数据总库")
         self._btn_merge_write_db.setProperty("variant", "outline")
         self._btn_merge_write_db.setProperty("compact", True)
         self._btn_merge_write_db.setIconSize(QSize(14, 14))
@@ -385,7 +405,7 @@ class TablesMergeTabMixin:
         self._merge_keep_combo.addItem("保留首条", "first")
         self._merge_keep_combo.addItem("保留末条", "last")
         self._merge_keep_combo.addItem("保留字段最全", "most_complete")
-        self._merge_keep_combo.addItem("字段互补合并 (Coalesce)", "coalesce")
+        self._merge_keep_combo.addItem("字段互补合并", "coalesce")
         if show_adv:
             self._merge_keep_combo.addItem("保留最高标签质量", "highest_tag_score")
 
@@ -399,20 +419,13 @@ class TablesMergeTabMixin:
         is_union_all = mode == "union_all"
         is_union_dedup = mode == "union_dedup"
 
-        self._merge_align_lbl.setVisible(not is_join)
         self._merge_align_combo.setVisible(not is_join)
-        self._merge_join_lbl.setVisible(is_join)
-        self._merge_join_combo.setVisible(is_join)
-        self._merge_join_match_combo.setVisible(is_join)
-        self._merge_primary_lbl.setVisible(is_join)
-        self._merge_primary_combo.setVisible(is_join)
+        self._merge_join_row_widget.setVisible(is_join)
 
         self._merge_row2_widget.setVisible(not is_union_all)
         dedup_mode = self._merge_dedup_mode_combo.currentData() or "smart_code"
         show_col = (not is_union_all) and (dedup_mode == "column_value")
-        self._merge_col_lbl.setVisible(show_col)
-        self._merge_col_combo.setVisible(show_col)
-        self._btn_merge_per_table.setVisible(show_col)
+        self._merge_key_row_widget.setVisible(show_col)
 
         checked_ids = {t.table_id for t in self.checked_tables()}
         has_custom = any(self._merge_custom_keys.get(tid) for tid in checked_ids)
@@ -551,18 +564,27 @@ class TablesMergeTabMixin:
         snapshots = [t.clone(new_id=t.table_id) for t in tables]
         snapshot_sig = self._compute_tables_snapshot(tables)
         parser_engine = self.ctx.parser
+        cancel_ev = threading.Event()
 
         self._merge_gen += 1
         gen = self._merge_gen
 
+        self._merge_prog_widget.setVisible(True)
         self._merge_progress.setVisible(True)
         self._merge_progress.setRange(0, 0)
         self._btn_cancel_merge.setVisible(True)
 
         def _task() -> TableMergeResult:
-            return merge_tables(snapshots, config, parser_engine=parser_engine)
+            return _call_with_cancel(
+                merge_tables,
+                snapshots,
+                config,
+                parser_engine=parser_engine,
+                cancel_check=cancel_ev.is_set,
+            )
 
         worker = self._make_worker(_task)
+        worker._cancel_event = cancel_ev  # type: ignore[attr-defined]
         self._merge_worker = worker
         worker.succeeded.connect(
             lambda res, g=gen, sig=snapshot_sig: self._on_merge_finished(g, sig, res)
@@ -571,21 +593,25 @@ class TablesMergeTabMixin:
         if hasattr(worker, "cancelled"):
             worker.cancelled.connect(lambda g=gen: self._on_merge_cancelled(g))
         worker.finished.connect(lambda w=worker: self._clear_worker_ref("_merge_worker", w))
-        self._sync_controls_state()
         worker.start()
+        self._sync_controls_state()
 
     def _cancel_merge(self) -> None:
         self._merge_gen += 1
         worker = self._merge_worker
         if worker is not None:
+            ev = getattr(worker, "_cancel_event", None)
+            if isinstance(ev, threading.Event):
+                ev.set()
             try:
                 worker.cancel()
             except RuntimeError:
                 pass
+        self._merge_prog_widget.setVisible(False)
         self._merge_progress.setVisible(False)
         self._btn_cancel_merge.setVisible(False)
         self._sync_controls_state()
-        self.ctx.notify("已请求取消表格合并", "info")
+        self.ctx.notify("已取消合并", "info")
 
     def _on_merge_finished(
         self,
@@ -595,6 +621,7 @@ class TablesMergeTabMixin:
     ) -> None:
         if gen != self._merge_gen:
             return
+        self._merge_prog_widget.setVisible(False)
         self._merge_progress.setVisible(False)
         self._btn_cancel_merge.setVisible(False)
         self.load_merge_result(result, snapshot=snapshot_sig)
@@ -608,14 +635,18 @@ class TablesMergeTabMixin:
     def _on_merge_failed(self, gen: int, detail: str) -> None:
         if gen != self._merge_gen:
             return
+        self._merge_prog_widget.setVisible(False)
         self._merge_progress.setVisible(False)
         self._btn_cancel_merge.setVisible(False)
         self._sync_controls_state()
+        if "InterruptedError" in detail or detail.strip().startswith("操作已取消"):
+            return
         ScrollableDetailDialog("表格合并出错", "执行表格合并时发生错误：", detail, parent=self).exec()
 
     def _on_merge_cancelled(self, gen: int) -> None:
         if gen != self._merge_gen:
             return
+        self._merge_prog_widget.setVisible(False)
         self._merge_progress.setVisible(False)
         self._btn_cancel_merge.setVisible(False)
         self._sync_controls_state()
@@ -639,8 +670,9 @@ class TablesMergeTabMixin:
             copy_columns=mono_cols,
             reset_filter=True,
         )
-        if self._merge_result_header_mgr is not None:
-            self._merge_result_header_mgr.sync_dynamic_columns(auto_fit=True)
+        self._merge_stack.setCurrentIndex(1)
+        ds_key = f"merge:{self._merge_gen}:{merged.table_id}:{merged.row_count}:{','.join(merged.headers)}"
+        _sync_dynamic_header(self._merge_result_header_mgr, auto_fit=True, dataset_key=ds_key)
         self._reset_table_view_sort_indicator(self._tv_merge_result)
 
         dropped_headers = [s.label for s in _MERGE_DROPPED_SPECS]
@@ -673,20 +705,19 @@ class TablesMergeTabMixin:
         if self._merge_dropped_header_mgr is not None:
             self._merge_dropped_header_mgr.reapply_sort()
 
-        self._merge_preview_tabs.setTabText(0, f"合并结果表 ({merged.row_count:,} 行 × {merged.col_count} 列)")
-        self._merge_preview_tabs.setTabText(1, f"被去重明细 ({len(dropped_rows):,})")
+        self._merge_preview_tabs.setTabText(0, f"合并结果 ({merged.row_count:,} 行 · {merged.col_count} 列)")
+        self._merge_preview_tabs.setTabText(1, f"去重明细 ({len(dropped_rows):,})")
 
         stats_parts = [
-            f"合并结果：{merged.row_count:,} 行 × {merged.col_count} 列",
-            f"去重移除：{len(dropped_rows):,} 行",
+            f"结果 {merged.row_count:,}×{merged.col_count}",
+            f"去重 {len(dropped_rows):,}",
         ]
         if result.stats.get("duplicate_groups_merged"):
-            stats_parts.append(f"合并重复组：{result.stats['duplicate_groups_merged']:,} 组")
+            stats_parts.append(f"重复组 {result.stats['duplicate_groups_merged']:,}")
         if result.stats.get("input_rows"):
-            stats_parts.insert(0, f"原始输入：{result.stats['input_rows']:,} 行")
+            stats_parts.insert(0, f"输入 {result.stats['input_rows']:,}")
         self._merge_summary_lbl.setText(" · ".join(stats_parts))
 
-        self._merge_stack.setCurrentIndex(1)
         self._apply_merge_filter()
         self._sync_controls_state()
 
@@ -730,13 +761,12 @@ class TablesMergeTabMixin:
         self._merge_search.blockSignals(False)
         self._merge_dropped_refs.clear()
 
-        if self._merge_result_header_mgr is not None:
-            self._merge_result_header_mgr.sync_dynamic_columns(auto_fit=False)
+        _sync_dynamic_header(self._merge_result_header_mgr, auto_fit=False, dataset_key="")
         self._reset_table_view_sort_indicator(self._tv_merge_result)
 
-        self._merge_preview_tabs.setTabText(0, "合并结果表 (0 行)")
-        self._merge_preview_tabs.setTabText(1, "被去重明细 (0)")
-        self._merge_summary_lbl.setText("勾选左侧表格后点击「合并预览」（支持单表去重或多表合并）")
+        self._merge_preview_tabs.setTabText(0, "合并结果 (0 行)")
+        self._merge_preview_tabs.setTabText(1, "去重明细 (0)")
+        self._merge_summary_lbl.setText("未生成合并预览")
         self._merge_filter_lbl.setText("0 行")
         self._merge_stack.setCurrentIndex(0)
         for btn in (
@@ -766,14 +796,11 @@ class TablesMergeTabMixin:
             return
 
         dlg = ScrollableDetailDialog(
-            title="确认写入当前数据总库",
-            summary=(
-                f"即将把合并结果「{merged.name}」（共 {merged.row_count:,} 行）"
-                f"解析标准编码并写入当前数据库「{Path(self.ctx.db.db_path).name}」："
-            ),
-            detail_text="系统将在后台线程自动提取每行的标准编码并创建导入批次记录。",
+            title="确认写入总库",
+            summary=f"将「{merged.name}」（{merged.row_count:,} 行）写入「{Path(self.ctx.db.db_path).name}」？",
+            detail_text="",
             confirm_mode=True,
-            confirm_label="确认写入总库",
+            confirm_label="确认写入",
             parent=self,
         )
         if dlg.exec() != QDialog.DialogCode.Accepted:
@@ -793,36 +820,31 @@ class TablesMergeTabMixin:
 
         self._db_import_gen += 1
         gen = self._db_import_gen
+        cancel_ev = threading.Event()
         self._db_import_progress.setVisible(True)
         self._db_import_progress.setRange(0, 0)
 
         def _task() -> dict[str, Any]:
+            kwargs: dict[str, Any] = {
+                "code_column": preferred_code_col if "fallback_scan_all" in sig_params else None,
+                "source_name": source_name,
+            }
             if "fallback_scan_all" in sig_params:
-                return import_table_to_database(
-                    snapshot,
-                    db_repo,
-                    parser_engine,
-                    code_column=preferred_code_col,
-                    source_name=source_name,
-                    fallback_scan_all=True,
-                )
-            return import_table_to_database(
-                snapshot,
-                db_repo,
-                parser_engine,
-                code_column=None,
-                source_name=source_name,
-            )
+                kwargs["fallback_scan_all"] = True
+            if "cancel_check" in sig_params:
+                kwargs["cancel_check"] = cancel_ev.is_set
+            return import_table_to_database(snapshot, db_repo, parser_engine, **kwargs)
 
         worker = self._make_worker(_task)
+        worker._cancel_event = cancel_ev  # type: ignore[attr-defined]
         self._db_import_worker = worker
         worker.succeeded.connect(lambda res, g=gen: self._on_db_import_finished(g, res))
         worker.failed.connect(lambda detail, g=gen: self._on_db_import_failed(g, detail))
         if hasattr(worker, "cancelled"):
             worker.cancelled.connect(lambda g=gen: self._on_db_import_cancelled(g))
         worker.finished.connect(lambda w=worker: self._clear_worker_ref("_db_import_worker", w))
-        self._sync_controls_state()
         worker.start()
+        self._sync_controls_state()
 
     def _on_db_import_finished(self, gen: int, res: dict[str, Any]) -> None:
         if gen != self._db_import_gen:
@@ -843,6 +865,8 @@ class TablesMergeTabMixin:
             return
         self._db_import_progress.setVisible(False)
         self._sync_controls_state()
+        if "InterruptedError" in detail or detail.strip().startswith("操作已取消"):
+            return
         ScrollableDetailDialog("写入数据总库失败", "写入数据总库时发生错误：", detail, parent=self).exec()
 
     def _on_db_import_cancelled(self, gen: int) -> None:
