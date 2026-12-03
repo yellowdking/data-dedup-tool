@@ -9,62 +9,36 @@ from typing import Any, Callable, Optional
 
 from PySide6.QtCore import QSize, Qt, QTimer
 from PySide6.QtWidgets import (
-    QAbstractItemView,
-    QDialog,
-    QPushButton,
-    QSplitter,
-    QTabWidget,
-    QVBoxLayout,
-    QWidget,
+    QAbstractItemView, QDialog, QPushButton, QSplitter, QTabWidget, QVBoxLayout, QWidget,
 )
 
 from src.core.doc_reader import read_database_as_table
-from src.core.table_data import (
-    DataTable,
-    TableDedupReport,
-    TableMergeResult,
-    TableRowRef,
-)
+from src.core.table_data import DataTable, TableDedupReport, TableMergeResult, TableRowRef
 from src.ui.app_context import AppContext
-from src.ui.delegates import sync_widget_craft_theme
+from src.ui.compare_ab_models import (
+    extract_drop_paths, get_ctx_db_display_name, restore_splitter_sizes, save_splitter_sizes,
+)
 from src.ui.icons import get_icon
 from src.ui.table_header import TableHeaderManager
 from src.ui.table_preview_model import DynamicTableModel
 from src.ui.tables_dedup_tab import TablesDedupTabMixin
 from src.ui.tables_dialogs import (
-    _ColumnManagerDialog,
-    _ImportOptionsDialog,
-    _PerTableKeyDialog,
-    _RowDetailDialog,
-    _call_load_tables_from_file,
-    _inspect_file_for_import,
+    _ColumnManagerDialog, _ImportOptionsDialog, _PerTableKeyDialog, _RowDetailDialog,
+    _call_load_tables_from_file, _inspect_file_for_import,
 )
 from src.ui.tables_merge_tab import TablesMergeTabMixin
 from src.ui.tables_source_panel import TablesSourcePanelMixin
 from src.ui.tables_widgets import (
-    TablesPreviewAndExportMixin,
-    _BadgeIconCache,
-    _CompactTableDropZone,
-    _InlineMetricBar,
-    _call_with_cancel,
-    _format_row_summary,
-    _set_leading_search_icon,
+    _ALLOWED_DROP_EXTS, TablesPreviewAndExportMixin, _BadgeIconCache, _CompactTableDropZone,
+    _InlineMetricBar, _call_with_cancel, _format_row_summary, _set_leading_search_icon,
 )
 from src.ui.theme import get_palette
 from src.ui.widgets import PageHeaderBar, ScrollableDetailDialog, WorkerThread
 
 __all__ = [
-    "TablesView",
-    "_BadgeIconCache",
-    "_ColumnManagerDialog",
-    "_CompactTableDropZone",
-    "_ImportOptionsDialog",
-    "_InlineMetricBar",
-    "_PerTableKeyDialog",
-    "_RowDetailDialog",
-    "_call_load_tables_from_file",
-    "_format_row_summary",
-    "_inspect_file_for_import",
+    "TablesView", "_BadgeIconCache", "_ColumnManagerDialog", "_CompactTableDropZone",
+    "_ImportOptionsDialog", "_InlineMetricBar", "_PerTableKeyDialog", "_RowDetailDialog",
+    "_call_load_tables_from_file", "_format_row_summary", "_inspect_file_for_import",
 ]
 
 
@@ -132,32 +106,17 @@ class TablesView(
         self._merge_dropped_model = DynamicTableModel(theme=theme, parent=self)
 
         self._all_models: list[DynamicTableModel] = [
-            self._preview_model,
-            self._dedup_cross_model,
-            self._dedup_intra_model,
-            self._dedup_inter_model,
-            self._dedup_unique_model,
-            self._dedup_unrec_model,
-            self._merge_result_model,
-            self._merge_dropped_model,
+            self._preview_model, self._dedup_cross_model, self._dedup_intra_model, self._dedup_inter_model,
+            self._dedup_unique_model, self._dedup_unrec_model, self._merge_result_model, self._merge_dropped_model,
         ]
 
         # Debounce timers for instant table search
-        self._preview_search_timer = QTimer(self)
-        self._preview_search_timer.setSingleShot(True)
-        self._preview_search_timer.setInterval(120)
-        self._preview_search_timer.timeout.connect(self._apply_preview_filter)
+        self._preview_search_timer, self._dedup_search_timer, self._merge_search_timer = (
+            self._make_debounce(slot)
+            for slot in (self._apply_preview_filter, self._apply_dedup_filter, self._apply_merge_filter)
+        )
 
-        self._dedup_search_timer = QTimer(self)
-        self._dedup_search_timer.setSingleShot(True)
-        self._dedup_search_timer.setInterval(120)
-        self._dedup_search_timer.timeout.connect(self._apply_dedup_filter)
-
-        self._merge_search_timer = QTimer(self)
-        self._merge_search_timer.setSingleShot(True)
-        self._merge_search_timer.setInterval(120)
-        self._merge_search_timer.timeout.connect(self._apply_merge_filter)
-
+        self.setAcceptDrops(True)
         self._setup_ui()
         self._refresh_view_icons(theme)
         self.ctx.theme_changed.connect(self.apply_theme)
@@ -167,6 +126,18 @@ class TablesView(
         if hasattr(self.ctx, "db_about_to_switch"):
             self.ctx.db_about_to_switch.connect(self.cancel_active_workers)
         self._sync_controls_state()
+
+    _WORKER_ATTRS = (
+        "_inspect_worker", "_load_worker", "_db_load_worker",
+        "_dedup_worker", "_merge_worker", "_export_worker", "_db_import_worker",
+    )
+
+    def _make_debounce(self, slot: Callable[[], None]) -> QTimer:
+        t = QTimer(self)
+        t.setSingleShot(True)
+        t.setInterval(120)
+        t.timeout.connect(slot)
+        return t
 
     def _make_worker(self, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> WorkerThread:
         return WorkerThread(fn, *args, parent=self, auto_delete=True, **kwargs)
@@ -199,10 +170,7 @@ class TablesView(
 
     def cancel_active_workers(self) -> None:
         """Cancel all running background workers cleanly."""
-        for attr in (
-            "_inspect_worker", "_load_worker", "_db_load_worker",
-            "_dedup_worker", "_merge_worker", "_export_worker", "_db_import_worker",
-        ):
+        for attr in self._WORKER_ATTRS:
             self._safe_stop_worker(attr, timeout_ms=2000)
         for pb, btn in (
             (self._left_progress, self._btn_cancel_left),
@@ -217,31 +185,20 @@ class TablesView(
 
     def shutdown(self) -> None:
         """Flush header layouts and cleanly cancel/join all background workers."""
-        self._inspect_gen += 1
-        self._load_gen += 1
-        self._db_load_gen += 1
-        self._dedup_gen += 1
-        self._merge_gen += 1
-        self._export_gen += 1
-        self._db_import_gen += 1
-
-        for timer in (
-            self._preview_search_timer,
-            self._dedup_search_timer,
-            self._merge_search_timer,
+        save_splitter_sizes(getattr(self, "_main_splitter", None), self.ctx, "tables_main", persist=True)
+        for attr in (
+            "_inspect_gen", "_load_gen", "_db_load_gen",
+            "_dedup_gen", "_merge_gen", "_export_gen", "_db_import_gen",
         ):
+            setattr(self, attr, getattr(self, attr) + 1)
+        for timer in (self._preview_search_timer, self._dedup_search_timer, self._merge_search_timer):
             timer.stop()
-
         for mgr in self._header_managers:
             try:
                 mgr.flush()
             except RuntimeError:
                 pass
-
-        for attr in (
-            "_inspect_worker", "_load_worker", "_db_load_worker",
-            "_dedup_worker", "_merge_worker", "_export_worker", "_db_import_worker",
-        ):
+        for attr in self._WORKER_ATTRS:
             self._safe_stop_worker(attr, timeout_ms=3000)
 
     def focus_search(self) -> None:
@@ -467,28 +424,19 @@ class TablesView(
 
     def _refresh_view_icons(self, theme: str) -> None:
         p = get_palette(theme)
-        cta = p["cta_text"]
-        std = p["icon_default"]
-
-        self._btn_add_files.setIcon(get_icon("plus", 15, cta, theme=theme))
+        cta, std = p["cta_text"], p["icon_default"]
         self._update_db_stale_hint()
-        self._btn_prev_cols.setIcon(get_icon("edit", 14, std, theme=theme))
-        self._btn_prev_col_menu.setIcon(get_icon("columns", 15, std, theme=theme))
-        self._btn_prev_export.setIcon(get_icon("download", 14, std, theme=theme))
-
-        self._btn_run_dedup.setIcon(get_icon("play", 14, cta, theme=theme))
-        self._btn_dedup_col_menu.setIcon(get_icon("columns", 15, std, theme=theme))
-        self._btn_dedup_export.setIcon(get_icon("download", 14, std, theme=theme))
-
-        self._btn_run_merge.setIcon(get_icon("play", 14, cta, theme=theme))
-        self._btn_merge_col_menu.setIcon(get_icon("columns", 15, std, theme=theme))
-        self._btn_merge_export.setIcon(get_icon("download", 14, std, theme=theme))
-        self._btn_merge_add_workspace.setIcon(get_icon("plus", 14, std, theme=theme))
-        self._btn_merge_write_db.setIcon(get_icon("database", 14, std, theme=theme))
-
-        _set_leading_search_icon(self._preview_search, theme)
-        _set_leading_search_icon(self._dedup_search, theme)
-        _set_leading_search_icon(self._merge_search, theme)
+        for btn, name, sz, color in (
+            (self._btn_add_files, "plus", 15, cta), (self._btn_prev_cols, "edit", 14, std),
+            (self._btn_prev_col_menu, "columns", 15, std), (self._btn_prev_export, "download", 14, std),
+            (self._btn_run_dedup, "play", 14, cta), (self._btn_dedup_col_menu, "columns", 15, std),
+            (self._btn_dedup_export, "download", 14, std), (self._btn_run_merge, "play", 14, cta),
+            (self._btn_merge_col_menu, "columns", 15, std), (self._btn_merge_export, "download", 14, std),
+            (self._btn_merge_add_workspace, "plus", 14, std), (self._btn_merge_write_db, "database", 14, std),
+        ):
+            btn.setIcon(get_icon(name, sz, color, theme=theme))
+        for search_ed in (self._preview_search, self._dedup_search, self._merge_search):
+            _set_leading_search_icon(search_ed, theme)
 
     def apply_theme(self, theme: str) -> None:
         """Propagate Light/Dark theme changes across models, pills, icons, and delegates."""
@@ -500,7 +448,6 @@ class TablesView(
         self._merge_empty.apply_theme(theme)
         self._refresh_source_panel_theme(theme)
         self._refresh_view_icons(theme)
-        sync_widget_craft_theme(self, theme)
 
     def switch_sub_tab(self, index: int) -> None:
         if 0 <= index < self._work_tabs.count():
@@ -724,7 +671,7 @@ class TablesView(
             return
 
         db_repo = self.ctx.db
-        db_stem = Path(db_repo.db_path).stem if not db_repo.is_memory else "内存库"
+        db_stem = get_ctx_db_display_name(self.ctx, str(db_repo.db_path)) if not db_repo.is_memory else "内存库"
         tbl_name = f"当前数据总库 ({db_stem})"
 
         self._db_load_gen += 1
@@ -850,10 +797,31 @@ class TablesView(
         self._main_splitter.addWidget(self._build_right_panel())
         self._main_splitter.setStretchFactor(0, 0)
         self._main_splitter.setStretchFactor(1, 1)
-        self._main_splitter.setSizes([244, 820])
+        restore_splitter_sizes(self._main_splitter, self.ctx, "tables_main", (244, 820))
+        self._main_splitter.splitterMoved.connect(
+            lambda _p, _i: save_splitter_sizes(self._main_splitter, self.ctx, "tables_main", from_move=True)
+        )
 
         body_lay.addWidget(self._main_splitter, 1)
         root.addWidget(body, 1)
+
+    def _drop_table_paths_if_idle(self, event: Any) -> list[str]:
+        if self._any_left_worker_running():
+            return []
+        return extract_drop_paths(event, allowed_exts=_ALLOWED_DROP_EXTS)
+
+    def dragEnterEvent(self, event: Any) -> None:
+        event.acceptProposedAction() if self._drop_table_paths_if_idle(event) else event.ignore()
+
+    def dragMoveEvent(self, event: Any) -> None:
+        event.acceptProposedAction() if self._drop_table_paths_if_idle(event) else event.ignore()
+
+    def dropEvent(self, event: Any) -> None:
+        if (paths := self._drop_table_paths_if_idle(event)):
+            event.acceptProposedAction()
+            self.load_files(paths)
+        else:
+            event.ignore()
 
     def _build_right_panel(self) -> QWidget:
         container = QWidget()
@@ -899,6 +867,7 @@ class TablesView(
         # Header & Left-panel actions
         self._btn_add_files.setEnabled(not left_busy)
         self._btn_load_db.setEnabled(not left_busy)
+        self.setAcceptDrops(not left_busy)
         self._drop_zone.setEnabled(not left_busy)
         self._drop_zone.setAcceptDrops(not left_busy)
         self._empty_preview_canvas.setAcceptDrops(not left_busy)
