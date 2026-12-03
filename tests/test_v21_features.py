@@ -4,13 +4,16 @@ from __future__ import annotations
 
 import os
 import time
+import tomllib
+import warnings
 from pathlib import Path
 from typing import Callable
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import pytest
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QMimeData, QPointF, Qt, QUrl
+from PySide6.QtGui import QDragEnterEvent, QDropEvent
 from PySide6.QtWidgets import QApplication
 
 from src.core.config import ConfigManager
@@ -24,7 +27,7 @@ from src.ui.library_dialogs import (
     collect_trashable_paths,
     move_paths_to_trash,
 )
-from src.ui.main_window import _FALLBACK_VERSION, MainWindow
+from src.ui.main_window import _FALLBACK_VERSION, APP_VERSION, MainWindow
 from src.ui.theme import (
     get_active_density,
     get_active_preset,
@@ -33,6 +36,7 @@ from src.ui.theme import (
 )
 from src.ui.view_duplicates import DuplicatesView
 from src.ui.view_settings import SettingsView
+from src.ui.widgets import WorkspaceSwitcher
 
 
 @pytest.fixture(scope="session")
@@ -301,7 +305,11 @@ def test_duplicates_filtered_safe_deletion_and_recycle_bin(
 def test_main_window_clipboard_appearance_and_close_after_shutdown(
     isolated_ctx: AppContext,
 ) -> None:
-    assert _FALLBACK_VERSION == "2.1.0"
+    pyproject_ver = tomllib.loads(
+        (Path(__file__).resolve().parent.parent / "pyproject.toml").read_text(encoding="utf-8")
+    )["project"]["version"]
+    assert _FALLBACK_VERSION == pyproject_ver
+    assert APP_VERSION.startswith(f"v{_FALLBACK_VERSION}")
     isolated_ctx.db.add_records(
         [
             DataRecord(
@@ -385,5 +393,121 @@ def test_main_window_clipboard_appearance_and_close_after_shutdown(
         assert reloaded.config.table_density == "compact"
     finally:
         set_active_appearance("linear", "comfortable")
+        win.deleteLater()
+        QApplication.processEvents()
+
+
+def test_main_window_zero_flash_lazy_views_scoped_theme_and_dnd(
+    isolated_ctx: AppContext,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    isolated_ctx.config_manager.update_window_geometry(
+        width=1200, height=760, x=None, y=None, maximized=True, qt_geometry_b64=""
+    )
+    app = QApplication.instance()
+    assert app is not None
+    app.setStyleSheet("QWidget { color: #000000; }")
+
+    win = MainWindow(isolated_ctx)
+    try:
+        # Zero-flash: maximized state applied without showing during __init__
+        assert win.isVisible() is False
+        assert bool(win.windowState() & Qt.WindowState.WindowMaximized) is True
+        assert app.styleSheet() == ""
+
+        # Lazy view instantiation: only LibraryView (slot 0) built at startup
+        assert win._views[0] is not None
+        assert all(v is None for v in win._views[1:])
+
+        # Scoped theme switch updates active view & marks other instantiated views dirty
+        sv = win.settings_view
+        assert win._views[5] is sv
+        assert f"当前库：默认总库 · {isolated_ctx.db.db_path}" == sv._db_path_label.text()
+
+        isolated_ctx.set_theme("dark")
+        QApplication.processEvents()
+        assert app.styleSheet() == ""
+        assert 5 in win._theme_dirty_views
+        # Accessing @property flushes dirty theme onto inactive view cleanly
+        assert win.settings_view is sv
+        assert 5 not in win._theme_dirty_views
+
+        # db_renamed updates WorkspaceSwitcher & SettingsView label in-place
+        isolated_ctx.rename_database("我的归档*")
+        QApplication.processEvents()
+        assert win.workspace_switcher.display_name == "我的归档*"
+        assert "当前库：我的归档* · " in sv._db_path_label.text()
+
+        # Window-level drag-and-drop for document files switches to ImportView and queues them
+        sample_txt = tmp_path / "dropped_codes.txt"
+        sample_txt.write_text("ABC-123.mp4\n", encoding="utf-8")
+        mime = QMimeData()
+        mime.setUrls([QUrl.fromLocalFile(str(sample_txt))])
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", DeprecationWarning)
+            drag_ev = QDragEnterEvent(
+                QPointF(10, 10).toPoint(),
+                Qt.DropAction.CopyAction,
+                mime,
+                Qt.MouseButton.LeftButton,
+                Qt.KeyboardModifier.NoModifier,
+            )
+            drop_ev = QDropEvent(
+                QPointF(10, 10).toPoint(),
+                Qt.DropAction.CopyAction,
+                mime,
+                Qt.MouseButton.LeftButton,
+                Qt.KeyboardModifier.NoModifier,
+            )
+        win.dragEnterEvent(drag_ev)
+        assert drag_ev.isAccepted() is True
+
+        win.dropEvent(drop_ev)
+        assert drop_ev.isAccepted() is True
+        assert win._stack.currentIndex() == 1
+        assert str(sample_txt) in win.import_view._queued_paths
+        assert _wait_until(lambda: win.import_view._current_preview is not None, timeout_s=10.0)
+
+        # SettingsView _test_input binds Ctrl+Return to run_parser_test immediately
+        sv._test_input.setPlainText("XYZ-789.mp4")
+        sv._test_timer.stop()
+        ctrl_ret_sc = next(
+            sc for sc in sv._test_input.findChildren(type(win._shortcuts[0]))
+            if sc.key().toString() in ("Ctrl+Return", "Ctrl+Enter")
+        )
+        ctrl_ret_sc.activated.emit()
+        assert sv._test_table.rowCount() == 1
+        assert sv._test_table.item(0, 2).text() == "XYZ-789"
+
+        # Dropping a .db file asks confirmation and switches database
+        from src.core.database import DatabaseRepository
+        from src.ui.widgets import ScrollableDetailDialog
+
+        dropped_db = tmp_path / "dropped_archive.db"
+        repo = DatabaseRepository(dropped_db)
+        repo.close()
+        monkeypatch.setattr(
+            ScrollableDetailDialog,
+            "exec",
+            lambda _self: ScrollableDetailDialog.DialogCode.Accepted,
+        )
+        db_mime = QMimeData()
+        db_mime.setUrls([QUrl.fromLocalFile(str(dropped_db))])
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", DeprecationWarning)
+            db_drop = QDropEvent(
+                QPointF(10, 10).toPoint(),
+                Qt.DropAction.CopyAction,
+                db_mime,
+                Qt.MouseButton.LeftButton,
+                Qt.KeyboardModifier.NoModifier,
+            )
+        win.dropEvent(db_drop)
+        assert db_drop.isAccepted() is True
+        assert Path(isolated_ctx.db.db_path).resolve() == dropped_db.resolve()
+        assert win.workspace_switcher.display_name == "dropped_archive"
+    finally:
+        win.shutdown()
         win.deleteLater()
         QApplication.processEvents()
