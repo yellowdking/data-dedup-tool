@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
+import warnings
 
-from PySide6.QtCore import QModelIndex, QPoint, QSize, Qt, QTimer
+from PySide6.QtCore import QEvent, QModelIndex, QPoint, QSize, Qt, QTimer
 from PySide6.QtGui import QAction, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QAbstractItemView, QButtonGroup, QDialog, QFileDialog, QFrame, QHBoxLayout,
@@ -45,6 +46,7 @@ class DuplicatesView(QWidget):
         self._initial_fit_done: bool = False
         self._load_gen: int = 0
         self._load_worker: Optional[WorkerThread] = None
+        self._retiring_workers: list[WorkerThread] = []
         self._cleanup_worker: Optional[WorkerThread] = None
         self._export_worker: Optional[WorkerThread] = None
         self._pressed_check_state: Optional[tuple[int, bool]] = None
@@ -105,33 +107,24 @@ class DuplicatesView(QWidget):
         self._table.pressed.connect(self._on_table_pressed)
         self._table.clicked.connect(self._on_table_clicked)
 
-        self._delegate = enhance_table_view(
-            self._table,
-            theme=self.ctx.config.theme,
-            on_code_copied=self._on_inline_code_copied,
-        )
-        self._header_manager = TableHeaderManager.attach(
-            self._table,
-            "duplicates_main",
-            DuplicateTableModel.COLUMN_SPECS,
-            self.ctx,
-        )
+        self._delegate = enhance_table_view(self._table, theme=self.ctx.config.theme, on_code_copied=self._on_inline_code_copied)
+        self._header_manager = TableHeaderManager.attach(self._table, "duplicates_main", DuplicateTableModel.COLUMN_SPECS, self.ctx)
         self._copy_helper = TableCopyHelper(
-            self._table,
-            self.ctx,
-            header_manager=self._header_manager,
-            code_column=DuplicateTableModel.COL_CODE,
-            name_column=DuplicateTableModel.COL_FILE_NAME,
-            code_extractor=self._extract_row_code,
-            name_extractor=self._extract_row_name,
-            path_extractor=self._extract_row_path,
-            default_ctrl_c_mode="code",
-            install_shortcuts=True,
+            self._table, self.ctx, header_manager=self._header_manager,
+            code_column=DuplicateTableModel.COL_CODE, name_column=DuplicateTableModel.COL_FILE_NAME,
+            code_extractor=self._extract_row_code, name_extractor=self._extract_row_name,
+            path_extractor=self._extract_row_path, default_ctrl_c_mode="code", install_shortcuts=True,
         )
 
-        self._sc_space = QShortcut(QKeySequence(Qt.Key.Key_Space), self._table)
-        self._sc_space.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
-        self._sc_space.activated.connect(self._toggle_selected_checks)
+        for attr, key, fn in (
+            ("_sc_space", Qt.Key.Key_Space, self._toggle_selected_checks),
+            ("_sc_delete", Qt.Key.Key_Delete, self._delete_checked_if_any),
+        ):
+            sc = QShortcut(QKeySequence(key), self._table)
+            sc.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+            sc.activated.connect(fn)
+            setattr(self, attr, sc)
+        self._table.installEventFilter(self)
 
         # 3. Single-row borderless toolbar
         toolbar = QFrame(body)
@@ -148,13 +141,12 @@ class DuplicatesView(QWidget):
         )
         self._search_input.setPlaceholderText("搜索...")
         self._search_input.textChanged.connect(lambda _: self._search_timer.start())
+        self._search_input.returnPressed.connect(self._flush_search_now)
+        self._search_input.installEventFilter(self)
         tb_layout.addWidget(self._search_input, 1)
 
         self._copy_btn = self._copy_helper.create_copy_split_button(
-            parent=toolbar,
-            primary_variant=False,
-            all_label="复制全部编码",
-            selected_label="复制选中编码",
+            parent=toolbar, primary_variant=False, all_label="复制全部编码", selected_label="复制选中编码",
         )
         tb_layout.addWidget(self._copy_btn)
 
@@ -171,16 +163,12 @@ class DuplicatesView(QWidget):
             self._smart_menu.addAction(label, lambda _=False, s=strat: self.apply_smart_selection(s))
 
         self._act_highest_tag_score = self._smart_menu.addAction(
-            "每组保留最高标签质量",
-            lambda _=False: self.apply_smart_selection(STRATEGY_KEEP_HIGHEST_TAG_SCORE),
+            "每组保留最高标签质量", lambda _=False: self.apply_smart_selection(STRATEGY_KEEP_HIGHEST_TAG_SCORE),
         )
-        self._act_highest_tag_score.setVisible(
-            bool(getattr(self.ctx.config, "show_advanced_fields", False))
-        )
+        self._act_highest_tag_score.setVisible(bool(getattr(self.ctx.config, "show_advanced_fields", False)))
         self._smart_menu.addSeparator()
-        self._smart_menu.addAction("全选当前列表", self.check_all)
-        self._smart_menu.addAction("反选当前列表", self.invert_checks)
-        self._smart_menu.addAction("取消全部勾选", self._clear_checks)
+        for label, fn in (("全选当前列表", self.check_all), ("反选当前列表", self.invert_checks), ("取消全部勾选", self._clear_checks)):
+            self._smart_menu.addAction(label, fn)
         self._smart_menu.addSeparator()
 
         self._act_protect_multipart = QAction("保护不同分集不被误删", self._smart_menu)
@@ -236,12 +224,8 @@ class DuplicatesView(QWidget):
         self._body_stack = QStackedWidget(body)
         self._body_stack.addWidget(self._table)
         self._empty_state = EmptyStateWidget(
-            icon_name="check-circle",
-            title="当前数据库没有重复记录",
-            subtitle="所有标准编码均保持唯一",
-            icon_tone="success",
-            theme=self.ctx.config.theme,
-            parent=body,
+            icon_name="check-circle", title="当前数据库没有重复记录", subtitle="所有标准编码均保持唯一",
+            icon_tone="success", theme=self.ctx.config.theme, parent=body,
         )
         self._body_stack.addWidget(self._empty_state)
         body_layout.addWidget(self._body_stack, 1)
@@ -250,24 +234,19 @@ class DuplicatesView(QWidget):
         footer_row = QHBoxLayout()
         footer_row.setContentsMargins(0, 2, 0, 0)
         footer_row.setSpacing(8)
-
         self._checked_label = QLabel("共 0 组重复")
         self._checked_label.setProperty("role", "muted")
-        footer_row.addWidget(self._checked_label)
-
         self._whole_group_badge = QLabel("")
         self._whole_group_badge.setProperty("badge", "danger")
         self._whole_group_badge.setVisible(False)
-        footer_row.addWidget(self._whole_group_badge)
-
         self._btn_clear_checks = QPushButton("取消勾选")
         self._btn_clear_checks.setProperty("variant", "ghost")
         self._btn_clear_checks.setProperty("compact", True)
         self._btn_clear_checks.setCursor(Qt.CursorShape.PointingHandCursor)
         self._btn_clear_checks.setVisible(False)
         self._btn_clear_checks.clicked.connect(self._clear_checks)
-        footer_row.addWidget(self._btn_clear_checks)
-
+        for w in (self._checked_label, self._whole_group_badge, self._btn_clear_checks):
+            footer_row.addWidget(w)
         footer_row.addStretch(1)
         body_layout.addLayout(footer_row)
         root.addWidget(body, 1)
@@ -279,10 +258,37 @@ class DuplicatesView(QWidget):
         self._search_timer.stop()
         _stop_worker_safely(self._load_worker)
         self._load_worker = None
+        for w in list(self._retiring_workers):
+            _stop_worker_safely(w)
+        self._retiring_workers.clear()
         _stop_worker_safely(self._cleanup_worker)
         self._cleanup_worker = None
         _stop_worker_safely(self._export_worker)
         self._export_worker = None
+
+    def eventFilter(self, obj: Any, event: Any) -> bool:
+        if event.type() == QEvent.Type.KeyPress:
+            if obj is self._search_input and event.key() == Qt.Key.Key_Escape:
+                if self._search_input.text():
+                    self._search_timer.stop()
+                    self._search_input.blockSignals(True)
+                    self._search_input.clear()
+                    self._search_input.blockSignals(False)
+                    self._apply_search_filter()
+                return True
+            if obj is self._table and event.key() == Qt.Key.Key_Delete and not event.modifiers():
+                self._delete_checked_if_any()
+                return True
+        return super().eventFilter(obj, event)
+
+    def _delete_checked_if_any(self) -> None:
+        if self._model.checked_count(visible_only=True) > 0:
+            self._delete_checked()
+
+    def _flush_search_now(self) -> None:
+        if self._search_timer.isActive():
+            self._search_timer.stop()
+        self._apply_search_filter()
 
     def shutdown(self) -> None:
         self._header_manager.flush()
@@ -354,7 +360,18 @@ class DuplicatesView(QWidget):
         self._search_input.blockSignals(True)
         self._search_input.clear()
         self._search_input.blockSignals(False)
+        self._groups = []
         self._model.set_search_query("")
+        self._model.set_groups([], preserve_checks=False)
+        self._copy_helper.update_split_buttons()
+        self._header.set_metrics("加载中...")
+        self._checked_label.setText("正在加载...")
+        self._btn_delete.setText("删除已勾选 (0)")
+        self._btn_delete.setEnabled(False)
+        self._whole_group_badge.setVisible(False)
+        self._btn_clear_checks.setVisible(False)
+        self._body_stack.setCurrentIndex(0)
+        self._empty_mode = ""
         if not self.isVisible():
             self._dirty = True
             return
@@ -396,9 +413,9 @@ class DuplicatesView(QWidget):
         expected_db = str(self.ctx.db.db_path)
         include_multipart = self._act_include_multipart.isChecked()
 
-        if self._load_worker is not None:
-            _stop_worker_safely(self._load_worker, timeout_ms=150)
+        if (prev := self._load_worker) is not None:
             self._load_worker = None
+            self._retire_load_worker(prev, timeout_ms=150)
 
         def _task() -> list[DuplicateGroup]:
             return self.ctx.db.get_duplicate_groups(include_multipart=include_multipart)
@@ -439,9 +456,32 @@ class DuplicatesView(QWidget):
             return
         ScrollableDetailDialog("加载重复项失败", "读取重复记录组时发生错误：", detail, parent=self).exec()
 
+    def _retire_load_worker(self, worker: WorkerThread, *, timeout_ms: int = 150) -> None:
+        if worker not in self._retiring_workers:
+            self._retiring_workers.append(worker)
+        worker.cancel()
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            for sig_name in ("progress", "succeeded", "failed", "cancelled"):
+                if (sig := getattr(worker, sig_name, None)) is not None:
+                    try:
+                        sig.disconnect()
+                    except (RuntimeError, TypeError):
+                        pass
+        try:
+            if worker.isRunning():
+                worker.wait(timeout_ms)
+            still_running = worker.isRunning()
+        except RuntimeError:
+            still_running = False
+        if not still_running and worker in self._retiring_workers:
+            self._retiring_workers.remove(worker)
+
     def _on_load_finished(self, worker: WorkerThread) -> None:
         if self._load_worker is worker:
             self._load_worker = None
+        if worker in self._retiring_workers:
+            self._retiring_workers.remove(worker)
 
     def _apply_search_filter(self) -> None:
         self._model.set_search_query(self._search_input.text().strip())
@@ -737,12 +777,8 @@ class DuplicatesView(QWidget):
             st.polish(self._checked_label)
 
     def _set_cleanup_busy(self, busy: bool) -> None:
-        self._table.setEnabled(not busy)
-        self._smart_btn.setEnabled(not busy)
-        self._more_btn.setEnabled(not busy)
-        self._btn_mode_flat.setEnabled(not busy)
-        self._btn_mode_grouped.setEnabled(not busy)
-        self._search_input.setEnabled(not busy)
+        for w in (self._table, self._smart_btn, self._more_btn, self._btn_mode_flat, self._btn_mode_grouped, self._search_input):
+            w.setEnabled(not busy)
         if busy:
             self._btn_delete.setEnabled(False)
             self._whole_group_badge.setVisible(False)
@@ -804,10 +840,7 @@ class DuplicatesView(QWidget):
 
         def _task() -> tuple[int, int, list[str]]:
             deleted = execute_duplicate_cleanup(self.ctx.db, ids, create_backup=True)
-            trashed = 0
-            failed: list[str] = []
-            if move_to_trash and trash_paths:
-                trashed, failed = move_paths_to_trash(trash_paths)
+            trashed, failed = move_paths_to_trash(trash_paths) if (move_to_trash and trash_paths) else (0, [])
             return deleted, trashed, failed
 
         worker = WorkerThread(_task, parent=self)
