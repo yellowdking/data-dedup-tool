@@ -13,8 +13,8 @@ from PySide6.QtCore import QSize, Qt
 from PySide6.QtGui import QAction
 from PySide6.QtWidgets import (
     QButtonGroup, QCheckBox, QComboBox, QFileDialog, QFrame, QHBoxLayout, QLabel, QLineEdit,
-    QMenu, QProgressBar, QPushButton, QStackedWidget, QTableView, QTabWidget, QToolButton,
-    QVBoxLayout, QWidget,
+    QMenu, QProgressBar, QPushButton, QSizePolicy, QStackedWidget, QTableView, QTabWidget,
+    QToolButton, QVBoxLayout, QWidget,
 )
 
 from src.core.dedup import compare_two_sources
@@ -90,21 +90,21 @@ class CompareABMixin:
         cards_row.setSpacing(8)
         cards_row.addWidget(
             self._build_ab_source_card(
-                side="A", title="清单 A · 基准",
-                placeholder="点击「总库」一键载入全库，或粘贴 / 拖入基准清单文件：\nABC-001.mp4\nPRJ-0042_4K.mkv",
+                side="A", title="基准 A",
+                placeholder="载入总库、拖入文件或粘贴清单...",
             ), 1,
         )
         swap_col = QVBoxLayout()
         swap_col.addStretch()
-        self._btn_swap_ab = _ab_btn(tooltip="互换清单 A（基准）与清单 B（目标）", slot=self.swap_ab_sides)
+        self._btn_swap_ab = _ab_btn(tooltip="互换清单 A 与清单 B", slot=self.swap_ab_sides)
         self._btn_swap_ab.setObjectName("SwapABButton")
         swap_col.addWidget(self._btn_swap_ab, 0, Qt.AlignmentFlag.AlignCenter)
         swap_col.addStretch()
         cards_row.addLayout(swap_col)
         cards_row.addWidget(
             self._build_ab_source_card(
-                side="B", title="清单 B · 目标",
-                placeholder="粘贴待核对的目标清单（每行一条），或拖入文档文件：\n#1 ABC-001 示例条目一\nNo.2 PRJ-0042 示例条目二",
+                side="B", title="目标 B",
+                placeholder="拖入文件或粘贴待核对清单...",
             ), 1,
         )
         top_layout.addLayout(cards_row)
@@ -116,15 +116,13 @@ class CompareABMixin:
         ctrl_row.addWidget(mode_lbl)
 
         self._cmb_ab_match_mode = QComboBox()
-        self._cmb_ab_match_mode.addItem("智能编码比对（推荐）", "smart_code")
+        self._cmb_ab_match_mode.addItem("智能编码比对", "smart_code")
         self._cmb_ab_match_mode.addItem("精确文本行比对", "exact_line")
-        self._cmb_ab_match_mode.setToolTip("智能编码比对：提取标准编码忽略命名差异；精确文本行比对：按原始文本行对比")
-        self._cmb_ab_match_mode.setMinimumWidth(164)
+        self._cmb_ab_match_mode.setMinimumWidth(148)
         ctrl_row.addWidget(self._cmb_ab_match_mode)
 
-        self._chk_ab_ignore_comp = QCheckBox("过滤伴随扩展名")
+        self._chk_ab_ignore_comp = QCheckBox("忽略伴随扩展名")
         self._chk_ab_ignore_comp.setChecked(self.ctx.config.ignore_companion_files)
-        self._chk_ab_ignore_comp.setToolTip("自动过滤 .jpg / .nfo / .srt 等伴随扩展名条目")
         ctrl_row.addWidget(self._chk_ab_ignore_comp)
         ctrl_row.addStretch()
 
@@ -136,7 +134,7 @@ class CompareABMixin:
         self._btn_cancel_ab = _ab_btn("取消", variant="ghost", compact=True, slot=self._cancel_ab_worker)
         self._btn_cancel_ab.setVisible(False)
         self._btn_toggle_ab_input = _ab_btn("收起输入区", variant="ghost", compact=True, slot=lambda: self.set_ab_input_collapsed(True))
-        self._btn_run_ab = _ab_btn("开始覆盖率对比", variant="primary", slot=self.run_ab_compare)
+        self._btn_run_ab = _ab_btn("开始对比", variant="primary", slot=self.run_ab_compare)
         for b in (self._btn_cancel_ab, self._btn_toggle_ab_input, self._btn_run_ab):
             ctrl_row.addWidget(b)
         top_layout.addLayout(ctrl_row)
@@ -150,13 +148,18 @@ class CompareABMixin:
         col_layout = QHBoxLayout(self._ab_input_collapsed_bar)
         col_layout.setContentsMargins(12, 0, 8, 0)
         col_layout.setSpacing(8)
-        self._lbl_ab_collapsed_summary = QLabel("基准 A：未载入  vs  目标 B：未载入")
+        self._lbl_ab_collapsed_summary = QLabel("基准 A：未载入  ·  目标 B：未载入")
         self._lbl_ab_collapsed_summary.setProperty("role", "subtitle")
+        self._lbl_ab_collapsed_summary.setMinimumWidth(0)
+        self._lbl_ab_collapsed_summary.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         col_layout.addWidget(self._lbl_ab_collapsed_summary, 1)
         self._ab_collapsed_progress = QProgressBar()
         self._ab_collapsed_progress.setFixedSize(100, 8)
         self._ab_collapsed_progress.setVisible(False)
         col_layout.addWidget(self._ab_collapsed_progress)
+        self._btn_cancel_ab_collapsed = _ab_btn("取消", variant="ghost", compact=True, slot=self._cancel_ab_worker)
+        self._btn_cancel_ab_collapsed.setVisible(False)
+        col_layout.addWidget(self._btn_cancel_ab_collapsed)
         self._btn_expand_ab_input = _ab_btn("展开修改", variant="ghost", compact=True, slot=lambda: self.set_ab_input_collapsed(False))
         self._btn_rerun_ab = _ab_btn("重新对比", variant="outline", compact=True, slot=self.run_ab_compare)
         col_layout.addWidget(self._btn_expand_ab_input)
@@ -174,8 +177,8 @@ class CompareABMixin:
 
         self._ab_result_stack = QStackedWidget()
         self._ab_empty_state = EmptyStateWidget(
-            icon_name="layers", title="双列表覆盖率与缺失核验",
-            subtitle="左侧载入基准清单 A（可一键载入当前总库），右侧提供目标核对清单 B，点击「开始覆盖率对比」快速定位缺失项",
+            icon_name="layers", title="双列表对比",
+            subtitle="",
             theme=theme,
         )
         self._ab_result_stack.addWidget(self._ab_empty_state)
@@ -190,25 +193,30 @@ class CompareABMixin:
         card = QFrame()
         card.setProperty("sourceCard", True)
         card.setProperty("sourceRole", "base" if side == "A" else "target")
+        card.setMinimumWidth(0)
         card_layout = QVBoxLayout(card)
-        card_layout.setContentsMargins(10, 8, 10, 8)
+        card_layout.setContentsMargins(8, 8, 8, 8)
         card_layout.setSpacing(6)
 
         hdr = QHBoxLayout()
-        hdr.setSpacing(6)
+        hdr.setSpacing(4)
         lbl_title = QLabel(title)
         lbl_title.setProperty("role", "section")
+        lbl_title.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         hdr.addWidget(lbl_title)
         badge = QLabel("未载入")
         badge.setProperty("badge", "muted")
+        badge.setMinimumWidth(0)
+        badge.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
         self._ab_badges[side] = badge
         hdr.addWidget(badge)
-        hdr.addStretch()
+        hdr.addStretch(1)
 
-        btn_db = _ab_btn("总库", variant="outline" if side == "A" else "", compact=True, tooltip="一键载入当前激活数据库", slot=lambda _=False, s=side: self.load_db_to_ab_side(s))
-        btn_file = _ab_btn("文件", compact=True, tooltip="多选 .txt / .docx / .xlsx / .csv 文件", slot=lambda _=False, s=side: self._pick_ab_files(s))
+        btn_db = _ab_btn("总库", variant="outline" if side == "A" else "", compact=True, slot=lambda _=False, s=side: self.load_db_to_ab_side(s))
+        btn_file = _ab_btn("文件", compact=True, slot=lambda _=False, s=side: self._pick_ab_files(s))
         btn_clear = _ab_btn("清空", variant="ghost", compact=True, slot=lambda _=False, s=side: self.clear_ab_side(s))
         for b in (btn_db, btn_file, btn_clear):
+            b.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
             hdr.addWidget(b)
         card_layout.addLayout(hdr)
 
@@ -242,15 +250,14 @@ class CompareABMixin:
         self._btn_copy_missing.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
         self._btn_copy_missing.setProperty("variant", "outline")
         self._btn_copy_missing.setText("复制缺失编码")
-        self._btn_copy_missing.setToolTip("按目标清单原顺序复制全部缺失编码（下拉可选空格/逗号/正则格式）")
         self._btn_copy_missing.setCursor(Qt.CursorShape.PointingHandCursor)
         self._btn_copy_missing.setEnabled(False)
         self._btn_copy_missing.clicked.connect(lambda _=False: self.copy_ab_missing_codes())
 
         copy_menu = QMenu(self._btn_copy_missing)
         for lbl, fmt in (
-            ("复制缺失编码（每行一个）", "newline"), ("复制为多词检索（空格分隔）", "space"),
-            ("复制为逗号分隔", "comma"), ("复制为正则 OR 检索式", "regex"),
+            ("复制缺失编码", "newline"), ("空格分隔", "space"),
+            ("逗号分隔", "comma"), ("正则 OR", "regex"),
         ):
             copy_menu.addAction(lbl).triggered.connect(lambda _=False, f=fmt: self.copy_ab_missing_codes(f))
         self._btn_copy_missing.setMenu(copy_menu)
@@ -264,7 +271,7 @@ class CompareABMixin:
         self._btn_export_ab = _ab_btn("导出报告")
         self._btn_export_ab.setEnabled(False)
         export_menu = QMenu(self._btn_export_ab)
-        export_menu.addAction("完整对比报告 Excel (5 Sheet)").triggered.connect(lambda: self.export_ab_full_report())
+        export_menu.addAction("Excel 完整报告").triggered.connect(lambda: self.export_ab_full_report())
         export_menu.addSeparator()
         act_txt = QAction("缺失清单 TXT", export_menu)
         act_txt.setEnabled(False)
@@ -330,10 +337,10 @@ class CompareABMixin:
         filter_row.addStretch()
 
         self._ab_checklist_search = QLineEdit()
-        self._ab_checklist_search.setPlaceholderText("搜索编码 / 目标文本 / 基准A文件名...")
+        self._ab_checklist_search.setPlaceholderText("搜索...")
         self._ab_checklist_search.setClearButtonEnabled(True)
-        self._ab_checklist_search.setMinimumWidth(220)
-        self._ab_checklist_search.setMaximumWidth(320)
+        self._ab_checklist_search.setMinimumWidth(160)
+        self._ab_checklist_search.setMaximumWidth(280)
         self._ab_search_icon_action = self._ab_checklist_search.addAction(
             get_icon("search", 14, theme=self.ctx.config.theme), QLineEdit.ActionPosition.LeadingPosition
         )
@@ -384,27 +391,33 @@ class CompareABMixin:
         editor.setPlainText(text)
         editor.blockSignals(False)
 
+    def _sync_ab_editor_readonly(self, side: str) -> None:
+        st = self._ab_sides[side]
+        ro = self._is_worker_running(self._ab_worker) or st.kind in ("db", "files") or (st.full_text_override is not None)
+        self._ab_editors[side].setReadOnly(ro)
+
     def load_db_to_ab_side(self, side: str) -> int:
         if side not in ("A", "B"):
             return 0
         stats = self.ctx.db.get_stats()
         total = stats.total_records
         if total <= 0:
-            self.ctx.notify("当前数据库为空，请先导入数据或改用文件/粘贴方式", "warning")
+            self.ctx.notify("当前数据库为空", "warning")
             return 0
         db_path = str(self.ctx.db.db_path)
         lines = [f"{r.canonical_code}  |  {r.file_name or r.raw_text}" for r in self.ctx.db.query_records(limit=120, sort_by="id", sort_desc=False)]
         if total > len(lines):
-            lines.append(f"... 当前总库共 {total:,} 条记录（仅预览前 {len(lines)} 条，对比时自动载入全库）")
+            lines.append(f"... 共 {total:,} 条")
         self._ab_sides[side] = _SourceSideState(kind="db", db_path=db_path, db_name=Path(db_path).name, db_count=total, line_count=total)
         self._set_editor_text_silently(side, "\n".join(lines))
-        self._set_side_badge(side, f"当前总库 ({total:,} 条)", "success", tooltip=f"当前数据库：{db_path}（{total:,} 条，{stats.unique_codes:,} 编码）")
+        self._sync_ab_editor_readonly(side)
+        self._set_side_badge(side, f"当前总库 · {total:,}", "success", tooltip=f"{db_path}（{total:,} 条）")
         self._update_ab_run_button()
-        self.ctx.notify(f"已载入当前总库至清单 {side}（{total:,} 条记录）", "success")
+        self.ctx.notify(f"已载入总库至 {side}（{total:,} 条）", "success")
         return total
 
     def _pick_ab_files(self, side: str) -> None:
-        paths, _ = QFileDialog.getOpenFileNames(self, f"选择清单 {side} 文件（可多选）", self.ctx.config.default_import_dir or str(Path.home()), _COMPARE_FILE_FILTER)
+        paths, _ = QFileDialog.getOpenFileNames(self, "选择文件", self.ctx.config.default_import_dir or str(Path.home()), _COMPARE_FILE_FILTER)
         if not paths:
             return
         try:
@@ -419,7 +432,10 @@ class CompareABMixin:
             return
         self._ab_sides[side] = _SourceSideState(kind="files", file_paths=valid)
         self._set_editor_text_silently(side, _build_files_preview_text(valid))
-        self._set_side_badge(side, f"文件: {Path(valid[0]).name}" if len(valid) == 1 else f"已选 {len(valid)} 个文件", "accent", tooltip="\n".join(valid))
+        self._sync_ab_editor_readonly(side)
+        fname = Path(valid[0]).name
+        short_name = fname if len(fname) <= 12 else f"{fname[:10]}…"
+        self._set_side_badge(side, short_name if len(valid) == 1 else f"{len(valid)} 个文件", "accent", tooltip="\n".join(valid))
         self._update_ab_run_button()
 
     def set_ab_text(self, side: str, text: str) -> None:
@@ -430,13 +446,14 @@ class CompareABMixin:
             self.clear_ab_side(side)
             return
         if cnt > _AB_MAX_DIRECT_PASTE_LINES:
-            prev = raw_lines[:_AB_VISUAL_PREVIEW_LINES] + [f"... 共 {cnt:,} 行（仅预览前 {_AB_VISUAL_PREVIEW_LINES} 行，完整内容已缓存）"]
+            prev = raw_lines[:_AB_VISUAL_PREVIEW_LINES] + [f"... 共 {cnt:,} 行"]
             self._ab_sides[side] = _SourceSideState(kind="text", full_text_override=text, line_count=cnt)
             self._set_editor_text_silently(side, "\n".join(prev))
         else:
             self._ab_sides[side] = _SourceSideState(kind="text", line_count=cnt)
             self._set_editor_text_silently(side, text)
-        self._set_side_badge(side, f"手动粘贴 ({cnt:,} 行)", "accent")
+        self._sync_ab_editor_readonly(side)
+        self._set_side_badge(side, f"已粘贴 {cnt:,} 行", "accent")
         self._update_ab_run_button()
 
     def clear_ab_side(self, side: str) -> None:
@@ -444,6 +461,7 @@ class CompareABMixin:
             return
         self._ab_sides[side] = _SourceSideState()
         self._set_editor_text_silently(side, "")
+        self._sync_ab_editor_readonly(side)
         self._set_side_badge(side, "未载入", "muted")
         if self._ab_input_collapsed:
             self.set_ab_input_collapsed(False)
@@ -452,7 +470,7 @@ class CompareABMixin:
     def _on_ab_editor_text_changed(self, side: str) -> None:
         n = sum(1 for ln in self._ab_editors[side].toPlainText().splitlines() if ln.strip())
         self._ab_sides[side] = _SourceSideState(kind="text", line_count=n) if n else _SourceSideState()
-        self._set_side_badge(side, f"手动粘贴 ({n:,} 行)" if n else "未载入", "accent" if n else "muted")
+        self._set_side_badge(side, f"已粘贴 {n:,} 行" if n else "未载入", "accent" if n else "muted")
         self._update_ab_run_button()
 
     def swap_ab_sides(self) -> None:
@@ -465,6 +483,8 @@ class CompareABMixin:
         self._ab_sides["A"], self._ab_sides["B"] = self._ab_sides["B"], self._ab_sides["A"]
         self._set_editor_text_silently("A", tb)
         self._set_editor_text_silently("B", ta)
+        self._sync_ab_editor_readonly("A")
+        self._sync_ab_editor_readonly("B")
         self._set_side_badge("A", *bb)
         self._set_side_badge("B", *ba)
         self._update_ab_run_button()
@@ -489,14 +509,15 @@ class CompareABMixin:
             bar.setVisible(busy)
             if busy:
                 bar.setRange(0, 0)
-        self._btn_cancel_ab.setVisible(busy)
-        self._btn_cancel_ab.setEnabled(busy)
+        for btn in (self._btn_cancel_ab, self._btn_cancel_ab_collapsed):
+            btn.setVisible(busy)
+            btn.setEnabled(busy)
         for ctrl in (self._btn_swap_ab, self._cmb_ab_match_mode, self._chk_ab_ignore_comp, self._btn_expand_ab_input):
             ctrl.setEnabled(not busy)
         for side in ("A", "B"):
             for btn in self._ab_side_buttons[side]:
                 btn.setEnabled(not busy)
-            self._ab_editors[side].setReadOnly(busy)
+            self._ab_editors[side].setReadOnly(True) if busy else self._sync_ab_editor_readonly(side)
         if busy:
             for ctrl in (
                 self._btn_run_ab, self._btn_rerun_ab, self._btn_copy_missing, self._btn_copy_matched,
@@ -506,12 +527,24 @@ class CompareABMixin:
         else:
             self._update_ab_run_button()
 
+    def _cancel_ab_on_db_switch(self) -> None:
+        self._ab_gen += 1
+        _stop_worker_safely(self._ab_worker)
+        self._ab_worker = None
+        self._set_ab_busy(False)
+
     def _on_ab_db_switched(self, _db_path: str) -> None:
+        self._ab_gen += 1
+        if self._is_worker_running(self._ab_worker):
+            _stop_worker_safely(self._ab_worker)
+            self._ab_worker = None
+            self._set_ab_busy(False)
         bound = [s for s in ("A", "B") if self._ab_sides[s].kind == "db"]
         if not bound:
             return
-        if self._is_worker_running(self._ab_worker):
-            self._cancel_ab_worker()
+        self._ab_result = None
+        self._ab_result_stack.setCurrentIndex(0)
+        self._restore_ab_action_buttons()
         total = self.ctx.db.get_stats().total_records
         for side in bound:
             self.load_db_to_ab_side(side) if total > 0 else self.clear_ab_side(side)
@@ -523,7 +556,7 @@ class CompareABMixin:
                 stats = stats or self.ctx.db.get_stats()
                 self._ab_sides[side].db_count = self._ab_sides[side].line_count = stats.total_records
                 self._set_side_badge(
-                    side, f"当前总库 ({stats.total_records:,} 条)", "success" if stats.total_records > 0 else "muted"
+                    side, f"当前总库 · {stats.total_records:,}", "success" if stats.total_records > 0 else "muted"
                 )
         self._update_ab_run_button()
 
@@ -553,7 +586,7 @@ class CompareABMixin:
     def _snapshot_side_payload(self, side: str, default_name: str) -> dict[str, Any]:
         st = self._ab_sides[side]
         return {
-            "kind": st.kind, "file_paths": list(st.file_paths),
+            "kind": st.kind, "db_path": st.db_path, "file_paths": list(st.file_paths),
             "text": st.full_text_override if st.full_text_override is not None else self._ab_editors[side].toPlainText(),
             "source_name": st.source_label(default_name),
         }
@@ -563,18 +596,19 @@ class CompareABMixin:
             self.ctx.notify("正在执行覆盖率对比，请稍候或先取消", "warning")
             return
         if not self._ab_side_ready("A") or not self._ab_side_ready("B"):
-            self.ctx.notify("请先为清单 A 和清单 B 分别提供数据来源", "warning")
+            self.ctx.notify("请先为清单 A 和清单 B 提供数据来源", "warning")
             return
 
         match_mode = str(self._cmb_ab_match_mode.currentData() or "smart_code")
         ignore_comp = self._chk_ab_ignore_comp.isChecked()
         comp_exts = self._get_companion_exts(ignore_comp)
+        expected_db = str(self.ctx.db.db_path)
         pa, pb = self._snapshot_side_payload("A", "基准清单A"), self._snapshot_side_payload("B", "目标清单B")
 
         self._ab_gen += 1
         gen = self._ab_gen
         self._set_ab_busy(True)
-        self._lbl_ab_verdict.setText("正在后台解析并计算覆盖率与缺失清单...")
+        self._lbl_ab_verdict.setText("正在后台对比...")
 
         wbox: list[Optional[WorkerThread]] = [None]
         _cancelled = lambda: bool(wbox[0] is not None and wbox[0].is_cancelled)
@@ -590,18 +624,21 @@ class CompareABMixin:
 
         worker = WorkerThread(_task, parent=self)
         wbox[0] = self._ab_worker = worker
-        worker.succeeded.connect(lambda res, g=gen: self._on_ab_compare_succeeded(g, res))
+        worker.succeeded.connect(lambda res, g=gen, dbp=expected_db: self._on_ab_compare_succeeded(g, res, dbp))
         worker.failed.connect(lambda detail, g=gen: self._on_ab_compare_failed(g, detail))
         worker.cancelled.connect(lambda g=gen: self._on_ab_compare_cancelled(g))
         worker.finished.connect(lambda w=worker, g=gen: self._on_ab_worker_finished(w, g))
         worker.start()
 
-    def _on_ab_compare_succeeded(self, gen: int, result: Optional[CompareResult]) -> None:
+    def _on_ab_compare_succeeded(self, gen: int, result: Optional[CompareResult], expected_db: str = "") -> None:
         if gen != self._ab_gen:
             return
         self._set_ab_busy(False)
         if result is None:
             self._on_ab_compare_cancelled(gen)
+            return
+        if expected_db and str(self.ctx.db.db_path) != expected_db:
+            self._on_ab_db_switched(str(self.ctx.db.db_path))
             return
 
         self._ab_result = result
@@ -668,7 +705,8 @@ class CompareABMixin:
             assert self._ab_worker is not None
             self._ab_worker.cancel()
             self._btn_cancel_ab.setEnabled(False)
-            self._lbl_ab_verdict.setText("正在取消覆盖率对比...")
+            self._btn_cancel_ab_collapsed.setEnabled(False)
+            self._lbl_ab_verdict.setText("正在取消...")
 
     def _restore_ab_action_buttons(self) -> None:
         res = self._ab_result
@@ -711,7 +749,7 @@ class CompareABMixin:
         if menu_kind in ("checklist", "missing", "matched") and self._ab_result and self._ab_result.missing_b_codes:
             menu.addSeparator()
             menu.addAction(f"复制全部缺失编码 ({len(self._ab_result.missing_b_codes)} 条)").triggered.connect(lambda: self.copy_ab_missing_codes("newline"))
-            menu.addAction("复制全部缺失编码（多词空格分隔）").triggered.connect(lambda: self.copy_ab_missing_codes("space"))
+            menu.addAction("空格分隔复制缺失编码").triggered.connect(lambda: self.copy_ab_missing_codes("space"))
         if not menu.isEmpty():
             menu.exec(tv.viewport().mapToGlobal(pos))
 
@@ -753,4 +791,4 @@ class CompareABMixin:
                 export_compare_result_excel(res, p)
             return p
 
-        self._run_ab_export("导出完整覆盖率对比报告", "双列表覆盖率对比报告.xlsx", "Excel 完整报告 (5工作表) (*.xlsx);;逐条核对明细 (*.csv)", save_path, _do)
+        self._run_ab_export("导出对比报告", "双列表对比报告.xlsx", "Excel 报告 (*.xlsx);;CSV 明细 (*.csv)", save_path, _do)
