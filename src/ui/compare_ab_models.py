@@ -22,6 +22,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QPlainTextEdit,
     QProgressBar,
+    QSizePolicy,
     QTableView,
     QVBoxLayout,
     QWidget,
@@ -57,6 +58,24 @@ def _repolish(widget: QWidget) -> None:
     if style is not None:
         style.unpolish(widget)
         style.polish(widget)
+
+
+def fit_table_to_viewport(tv: Optional[QTableView], ctx: Any) -> None:
+    """Distribute spare viewport width when no custom column layout is saved."""
+    from src.ui.table_header import TableHeaderManager
+
+    mgr = getattr(tv, "_table_header_manager", None) if tv is not None else None
+    if tv is None or not isinstance(mgr, TableHeaderManager) or not mgr._table_id or mgr._table_id in ctx.config.table_layouts or tv.viewport().width() <= 200:
+        return
+    hdr = tv.horizontalHeader()
+    hdr.blockSignals(True)
+    try:
+        for c, sp in enumerate(mgr._columns):
+            if not hdr.isSectionHidden(c):
+                tv.setColumnWidth(c, sp.default_width)
+        mgr._distribute_spare_width(len(mgr._columns))
+    finally:
+        hdr.blockSignals(False)
 
 
 def _stop_worker_safely(worker: Optional[WorkerThread], timeout_ms: int = 3000) -> None:
@@ -107,7 +126,7 @@ class _DroppablePlainTextEdit(QPlainTextEdit):
             return
         super().dragEnterEvent(event)
 
-    def dragLeaveEvent(self, event: QDragEnterEvent) -> None:
+    def dragLeaveEvent(self, event: Any) -> None:
         self._set_drag_active(False)
         super().dragLeaveEvent(event)
 
@@ -176,11 +195,11 @@ def _build_files_preview_text(paths: list[str]) -> str:
             except OSError:
                 return f"[文件] {p.name}"
             if truncated:
-                lines.append(f"... 仅预览前 {len(lines)} 行（对比时将在后台解析完整文件：{p.name}）")
+                lines.append(f"... 仅预览前 {len(lines)} 行")
             return "\n".join(lines) if lines else f"[空文件] {p.name}"
-        return f"[文档文件] {p.name}\n路径：{p}\n（点击「开始覆盖率对比」后将在后台解析全部内容）"
+        return f"[文档文件] {p.name}\n路径：{p}"
 
-    lines = [f"已选择 {len(paths)} 个文件（对比时将在后台依次解析全部内容）："]
+    lines = [f"已选 {len(paths)} 个文件："]
     for idx, item in enumerate(paths[:50], start=1):
         lines.append(f"  {idx}. {Path(item).name}")
     if len(paths) > 50:
@@ -760,6 +779,9 @@ def load_ab_side_items(
     """Load and parse one side (DB / multi-file / pasted text) off the UI thread."""
     kind, source_name = payload["kind"], payload["source_name"]
     if kind == "db":
+        expected = str(payload.get("db_path") or "")
+        if expected and str(ctx.db.db_path) != expected:
+            return None
         return None if cancel_check() else database_records_to_parse_results(ctx.db)
 
     if kind == "files":
@@ -822,16 +844,18 @@ class CoverageBannerWidget(QFrame):
         b_layout.setSpacing(6)
 
         top_row = QHBoxLayout()
-        top_row.setSpacing(10)
+        top_row.setSpacing(8)
 
         self.lbl_percent = QLabel("--")
         self.lbl_percent.setObjectName("CoveragePercent")
         self.lbl_percent.setProperty("coverageLevel", "idle")
         top_row.addWidget(self.lbl_percent, 0, Qt.AlignmentFlag.AlignVCenter)
 
-        self.lbl_verdict = QLabel("等待对比 — 载入已有基准清单 A 与目标核对清单 B 后开始核验")
+        self.lbl_verdict = QLabel("等待对比")
         self.lbl_verdict.setObjectName("CoverageVerdict")
-        self.lbl_verdict.setWordWrap(False)
+        self.lbl_verdict.setWordWrap(True)
+        self.lbl_verdict.setMinimumWidth(0)
+        self.lbl_verdict.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         top_row.addWidget(self.lbl_verdict, 1, Qt.AlignmentFlag.AlignVCenter)
 
         self.stat_b_total = self._make_pill("目标", "0", tone="true")
@@ -860,9 +884,10 @@ class CoverageBannerWidget(QFrame):
     def _make_pill(title: str, initial_val: str, *, tone: str = "true") -> tuple[QFrame, QLabel]:
         frame = QFrame()
         frame.setProperty("coverageStat", tone)
+        frame.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         fl = QHBoxLayout(frame)
-        fl.setContentsMargins(8, 2, 8, 2)
-        fl.setSpacing(5)
+        fl.setContentsMargins(6, 2, 6, 2)
+        fl.setSpacing(4)
         lbl_t = QLabel(title)
         lbl_t.setProperty("coverageStatTitle", True)
         fl.addWidget(lbl_t)
@@ -880,17 +905,16 @@ class CoverageBannerWidget(QFrame):
         )
         if total_b <= 0:
             level, state, pct_text, bar_val = "idle", "idle", "0.0%", 0
-            verdict = "目标清单 B 未识别到有效比对项（可切换为精确文本行比对）"
+            verdict = "未识别有效比对项"
         elif result.is_fully_covered:
             level, state, pct_text, bar_val = "full", "full", "100.0%", 1000
-            verdict = f"目标清单已全部包含 · 覆盖率 100.0%（{hit_b:,} / {total_b:,}，无缺失）"
+            verdict = f"已全部包含 · {hit_b:,}/{total_b:,}"
+            if result.unrecognized_b:
+                verdict += f" · 未识别 {len(result.unrecognized_b):,}"
         else:
             state = "partial"
             level = "high" if rate >= 70.0 else ("mid" if rate >= 30.0 else "low")
-            verdict = (
-                f"覆盖率 {rate:.1f}% · 已包含 {hit_b:,} / {total_b:,} · "
-                f"缺失 {missing_b:,} 项（基准 A {result.unique_a_count:,} 项）"
-            )
+            verdict = f"已包含 {hit_b:,}/{total_b:,} · 缺失 {missing_b:,}"
             if result.unrecognized_b:
                 verdict += f" · 未识别 {len(result.unrecognized_b):,}"
             pct_text, bar_val = f"{rate:.1f}%", max(0, min(1000, int(round(rate * 10))))
