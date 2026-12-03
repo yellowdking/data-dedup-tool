@@ -9,10 +9,12 @@ import tomllib
 from pathlib import Path
 from typing import Optional
 
-from PySide6.QtCore import QByteArray, QRect, QSize, Qt, QUrl
+from PySide6.QtCore import QByteArray, QRect, QSize, Qt, QTimer, QUrl
 from PySide6.QtGui import (
     QCloseEvent,
     QDesktopServices,
+    QDragEnterEvent,
+    QDropEvent,
     QGuiApplication,
     QIcon,
     QKeySequence,
@@ -35,21 +37,18 @@ from PySide6.QtWidgets import (
 )
 
 from src.core.config import APP_NAME, get_app_base_dir, get_resource_path, is_frozen
+from src.core.scanner import SUPPORTED_DOCUMENT_EXTENSIONS
 from src.ui.app_context import AppContext
 from src.ui.delegates import apply_table_density, sync_widget_craft_theme
-from src.ui.icons import get_brand_pixmap, get_icon
-from src.ui.proxy_style import sync_app_style_theme
+from src.ui.icons import get_brand_pixmap, get_icon, prewarm_common_icons
+from src.ui.proxy_style import sync_app_palette_and_popups, sync_app_style_theme
 from src.ui.theme import build_stylesheet, get_palette, set_active_appearance
-from src.ui.view_compare import CompareView
-from src.ui.view_duplicates import DuplicatesView
-from src.ui.view_import import ImportView
 from src.ui.view_library import LibraryView
-from src.ui.view_settings import SettingsView
-from src.ui.view_tables import TablesView
 from src.ui.widgets import ScrollableDetailDialog, ToastNotification, WorkspaceSwitcher
 from src.ui.win32_style import sync_win32_theme
 
-_FALLBACK_VERSION = "2.1.0"
+_FALLBACK_VERSION = "2.2.0"
+_DB_FILE_EXTENSIONS = {".db", ".sqlite", ".sqlite3"}
 
 
 def _resolve_app_version() -> str:
@@ -119,6 +118,8 @@ class MainWindow(QMainWindow):
         self._is_shut_down = False
         self._geometry_saved = False
         self._dirty_views: set[int] = set()
+        self._theme_dirty_views: set[int] = set()
+        self._applied_appearance_key: Optional[tuple[str, str, str]] = None
         self._shortcuts: list[QShortcut] = []
         self._nav_buttons: list[QPushButton] = []
         self._nav_by_index: dict[int, QPushButton] = {}
@@ -126,6 +127,7 @@ class MainWindow(QMainWindow):
 
         self.setWindowTitle(f"{APP_NAME} {APP_VERSION}")
         self.setMinimumSize(960, 620)
+        self.setAcceptDrops(True)
 
         icon_path = get_resource_path(Path("src") / "resources" / "app.ico")
         if icon_path.is_file():
@@ -135,16 +137,26 @@ class MainWindow(QMainWindow):
         self._setup_ui()
         self._setup_shortcuts()
         self._restore_geometry()
-        self._apply_theme(self.ctx.config.theme)
+        self._apply_theme(self.ctx.config.theme, force=True)
 
         self.ctx.data_changed.connect(self._on_data_changed)
         self.ctx.db_about_to_switch.connect(self._on_db_about_to_switch)
         self.ctx.db_switched.connect(self._on_db_switched)
+        if hasattr(self.ctx, "db_renamed"):
+            self.ctx.db_renamed.connect(self._on_db_renamed)
         self.ctx.theme_changed.connect(self._apply_theme)
         self.ctx.appearance_changed.connect(self._on_appearance_changed)
         self.ctx.toast_requested.connect(self._show_toast)
 
         self._refresh_workspace_and_badges()
+        QTimer.singleShot(250, self._prewarm_icons_safely)
+
+    @staticmethod
+    def _prewarm_icons_safely() -> None:
+        try:
+            prewarm_common_icons()
+        except Exception:
+            pass
 
     def _create_nav_button(
         self,
@@ -181,6 +193,8 @@ class MainWindow(QMainWindow):
 
     def _setup_ui(self) -> None:
         central = QWidget()
+        central.setAutoFillBackground(True)
+        self._central = central
         self.setCentralWidget(central)
 
         outer = QHBoxLayout(central)
@@ -191,6 +205,7 @@ class MainWindow(QMainWindow):
         sidebar = QFrame()
         sidebar.setObjectName("Sidebar")
         sidebar.setFixedWidth(212)
+        self._sidebar = sidebar
         sb_layout = QVBoxLayout(sidebar)
         sb_layout.setContentsMargins(10, 14, 10, 12)
         sb_layout.setSpacing(4)
@@ -222,6 +237,8 @@ class MainWindow(QMainWindow):
         self.workspace_switcher.database_selected.connect(self._on_db_selected)
         self.workspace_switcher.new_database_requested.connect(self._create_new_db)
         self.workspace_switcher.open_database_requested.connect(self._open_existing_db)
+        if hasattr(self.workspace_switcher, "rename_database_requested"):
+            self.workspace_switcher.rename_database_requested.connect(self._rename_current_db)
         self.workspace_switcher.open_folder_requested.connect(self._open_db_folder)
         sb_layout.addWidget(self.workspace_switcher)
 
@@ -288,29 +305,115 @@ class MainWindow(QMainWindow):
 
         # ---- Right Main Workspace (full-height QStackedWidget, zero global TopBar) ----
         self._stack = QStackedWidget()
-        self.library_view = LibraryView(self.ctx, self)
-        self.import_view = ImportView(self.ctx, self)
-        self.tables_view = TablesView(self.ctx, self)
-        self.compare_view = CompareView(self.ctx, self)
-        self.duplicates_view = DuplicatesView(self.ctx, self)
-        self.settings_view = SettingsView(self.ctx, self)
-
-        self._views: list[QWidget] = [
-            self.library_view,
-            self.import_view,
-            self.tables_view,
-            self.compare_view,
-            self.duplicates_view,
-            self.settings_view,
+        self._library_view = LibraryView(self.ctx, self)
+        self._disconnect_view_theme_signal(self._library_view)
+        self._views: list[Optional[QWidget]] = [
+            self._library_view,
+            None,
+            None,
+            None,
+            None,
+            None,
         ]
-        for view in self._views:
-            self._stack.addWidget(view)
+        self._stack.addWidget(self._library_view)
+        for _ in range(1, 6):
+            self._stack.addWidget(QWidget(self._stack))
 
         outer.addWidget(self._stack, 1)
 
         # Hide permanent bottom status bar; transient feedback uses bottom-right toast overlay
         self.statusBar().hide()
         self._toast = ToastNotification(self, theme=self.ctx.config.theme)
+
+    @property
+    def library_view(self):
+        return self._ensure_view(0)
+
+    @property
+    def import_view(self):
+        return self._ensure_view(1)
+
+    @property
+    def tables_view(self):
+        return self._ensure_view(2)
+
+    @property
+    def compare_view(self):
+        return self._ensure_view(3)
+
+    @property
+    def duplicates_view(self):
+        return self._ensure_view(4)
+
+    @property
+    def settings_view(self):
+        return self._ensure_view(5)
+
+    def _create_view(self, index: int) -> QWidget:
+        if index == 0:
+            return LibraryView(self.ctx, self)
+        if index == 1:
+            from src.ui.view_import import ImportView
+
+            return ImportView(self.ctx, self)
+        if index == 2:
+            from src.ui.view_tables import TablesView
+
+            return TablesView(self.ctx, self)
+        if index == 3:
+            from src.ui.view_compare import CompareView
+
+            return CompareView(self.ctx, self)
+        if index == 4:
+            from src.ui.view_duplicates import DuplicatesView
+
+            return DuplicatesView(self.ctx, self)
+        from src.ui.view_settings import SettingsView
+
+        return SettingsView(self.ctx, self)
+
+    def _disconnect_view_theme_signal(self, view: QWidget) -> None:
+        apply_fn = getattr(view, "apply_theme", None)
+        if callable(apply_fn):
+            try:
+                self.ctx.theme_changed.disconnect(apply_fn)
+            except (RuntimeError, TypeError):
+                pass
+
+    def _flush_view_theme(self, index: int, view: QWidget) -> None:
+        key = self._applied_appearance_key
+        if key is None:
+            norm = "dark" if self.ctx.config.theme == "dark" else "light"
+            preset, density = self._sync_appearance_state()
+        else:
+            norm, preset, density = key
+        view.setStyleSheet(build_stylesheet(norm, preset=preset, density=density))
+        sync_widget_craft_theme(view, norm)
+        apply_table_density(view, density)
+        apply_fn = getattr(view, "apply_theme", None)
+        if callable(apply_fn):
+            apply_fn(norm)
+        self._theme_dirty_views.discard(index)
+
+    def _ensure_view(self, index: int) -> QWidget:
+        view = self._views[index]
+        if view is None:
+            prev_idx = self._stack.currentIndex()
+            view = self._create_view(index)
+            self._disconnect_view_theme_signal(view)
+            placeholder = self._stack.widget(index)
+            self._views[index] = view
+            self._stack.insertWidget(index, view)
+            if placeholder is not None:
+                self._stack.removeWidget(placeholder)
+                placeholder.deleteLater()
+            if 0 <= prev_idx < self._stack.count():
+                self._stack.setCurrentIndex(prev_idx)
+            self._flush_view_theme(index, view)
+            self._dirty_views.discard(index)
+        elif index in self._theme_dirty_views:
+            self._flush_view_theme(index, view)
+        return view
 
     def _setup_shortcuts(self) -> None:
         """Bind global keyboard shortcuts (Ctrl+1..6, F5, Ctrl+F)."""
@@ -346,8 +449,8 @@ class MainWindow(QMainWindow):
 
     def _mark_inactive_views_dirty(self) -> None:
         current_idx = self._stack.currentIndex()
-        for idx in range(len(self._views)):
-            if idx != current_idx:
+        for idx, view in enumerate(self._views):
+            if view is not None and idx != current_idx:
                 self._dirty_views.add(idx)
 
     def _on_data_changed(self) -> None:
@@ -356,6 +459,8 @@ class MainWindow(QMainWindow):
 
     def _on_db_about_to_switch(self) -> None:
         for view in self._views:
+            if view is None:
+                continue
             hook = getattr(view, "cancel_active_workers", None) or getattr(view, "shutdown", None)
             if callable(hook):
                 try:
@@ -366,6 +471,9 @@ class MainWindow(QMainWindow):
     def _on_db_switched(self, _path: str = "") -> None:
         self._refresh_workspace_and_badges()
         self._mark_inactive_views_dirty()
+
+    def _on_db_renamed(self, _path: str = "") -> None:
+        self.workspace_switcher.set_display_name(self.ctx.get_db_display_name())
 
     def _refresh_active_view(self) -> None:
         self._refresh_stats()
@@ -387,6 +495,7 @@ class MainWindow(QMainWindow):
     def switch_view(self, index: int) -> None:
         if not (0 <= index < self._stack.count()):
             return
+        view = self._ensure_view(index)
         self._stack.setCurrentIndex(index)
         if index in self._nav_by_index:
             self._nav_by_index[index].setChecked(True)
@@ -394,9 +503,6 @@ class MainWindow(QMainWindow):
         was_dirty = index in self._dirty_views
         self._dirty_views.discard(index)
 
-        view = self._stack.widget(index)
-        if view is None:
-            return
         if callable(getattr(view, "on_activated", None)):
             view.on_activated()
         elif was_dirty and callable(getattr(view, "refresh_if_dirty", None)):
@@ -404,12 +510,18 @@ class MainWindow(QMainWindow):
 
     def _refresh_workspace_and_badges(self) -> None:
         stats = self.ctx.db.get_stats()
-        current_path = str(Path(self.ctx.db.db_path).resolve())
+        current_path = ":memory:" if self.ctx.db.is_memory else str(Path(self.ctx.db.db_path).resolve())
         recents = self.ctx.config_manager.get_recent_dbs(existing_only=False)
+        display_names = {
+            p: self.ctx.get_db_display_name(p)
+            for p in ([current_path, *recents] if current_path else recents)
+        }
         self.workspace_switcher.set_workspace(
             current_path=current_path,
             record_count=stats.total_records,
             recent_paths=recents,
+            current_display_name=self.ctx.get_db_display_name(current_path),
+            display_names=display_names,
         )
         self._update_nav_badges(stats.total_records, stats.duplicate_groups)
 
@@ -470,13 +582,13 @@ class MainWindow(QMainWindow):
 
         try:
             self.ctx.switch_database(target)
-            self.ctx.notify(f"已切换至数据库：{target_path.stem}", "success")
+            self.ctx.notify(f"已切换至数据库：{self.ctx.get_db_display_name(target)}", "success")
         except Exception as exc:
             ScrollableDetailDialog("切换数据库失败", str(exc), parent=self).exec()
             self._refresh_workspace_and_badges()
 
     def create_new_db(self) -> None:
-        """Open file dialog to create and switch to a new SQLite database."""
+        """Open dialog to create and switch to a new SQLite database."""
         self._create_new_db()
 
     def open_existing_db(self) -> None:
@@ -484,20 +596,36 @@ class MainWindow(QMainWindow):
         self._open_existing_db()
 
     def _create_new_db(self) -> None:
-        default_dir = str(Path(self.ctx.db.db_path).parent)
-        save_path, _ = QFileDialog.getSaveFileName(
-            self,
-            "新建数据库文件",
-            str(Path(default_dir) / "archive_new.db"),
-            "SQLite 数据库 (*.db);;所有文件 (*.*)",
-        )
-        if not save_path:
+        from src.ui.db_dialogs import CreateDatabaseDialog
+
+        dlg = CreateDatabaseDialog(self.ctx.config_manager, parent=self)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
             return
         try:
-            self.ctx.create_database(save_path, overwrite=True)
-            self.ctx.notify(f"已新建并切换到库：{Path(save_path).stem}", "success")
+            target = self.ctx.create_database(
+                dlg.db_path,
+                overwrite=False,
+                display_name=dlg.display_name,
+            )
+            self.ctx.notify(f"已新建并切换到库：{self.ctx.get_db_display_name(target)}", "success")
         except Exception as exc:
             ScrollableDetailDialog("新建数据库失败", str(exc), parent=self).exec()
+
+    def _rename_current_db(self) -> None:
+        from src.ui.db_dialogs import RenameDatabaseDialog
+
+        dlg = RenameDatabaseDialog(self.ctx.get_db_display_name(), parent=self)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        try:
+            final_path, on_disk = self.ctx.rename_database(dlg.new_name)
+            shown = self.ctx.get_db_display_name(final_path)
+            self.ctx.notify(
+                f"已重命名数据库：{shown}" if on_disk else f"已更新名称：{shown}",
+                "success",
+            )
+        except Exception as exc:
+            ScrollableDetailDialog("重命名数据库失败", str(exc), parent=self).exec()
 
     def _open_existing_db(self) -> None:
         default_dir = str(Path(self.ctx.db.db_path).parent)
@@ -511,7 +639,7 @@ class MainWindow(QMainWindow):
             return
         try:
             self.ctx.switch_database(path)
-            self.ctx.notify(f"已打开数据库：{Path(path).stem}", "success")
+            self.ctx.notify(f"已打开数据库：{self.ctx.get_db_display_name(path)}", "success")
         except Exception as exc:
             ScrollableDetailDialog("打开数据库失败", str(exc), parent=self).exec()
 
@@ -551,42 +679,63 @@ class MainWindow(QMainWindow):
     def _on_appearance_changed(self) -> None:
         self._apply_theme(self.ctx.config.theme)
 
-    def _apply_theme(self, theme: str) -> None:
+    def _apply_theme(self, theme: str, *, force: bool = False) -> None:
         norm = "dark" if theme == "dark" else "light"
         preset, density = self._sync_appearance_state()
+        key = (norm, preset, density)
+        if not force and self._applied_appearance_key == key:
+            return
+        self._applied_appearance_key = key
         p = get_palette(norm, preset=preset)
 
-        sync_app_style_theme(norm)
         app = QApplication.instance()
         if app is not None:
-            app.setStyleSheet(build_stylesheet(norm, preset=preset, density=density))
+            if app.styleSheet():
+                app.setStyleSheet("")
+            sync_app_palette_and_popups(app, norm, preset=preset, density=density)
+        sync_app_style_theme(norm)
         sync_win32_theme(norm)
-        sync_widget_craft_theme(self, norm)
-        apply_table_density(self, density)
 
-        self._brand_icon_label.setPixmap(get_brand_pixmap(size=26, theme=norm))
-        self.workspace_switcher.apply_theme(norm)
+        qss = build_stylesheet(norm, preset=preset, density=density)
+        current_idx = self._stack.currentIndex()
+        self.setUpdatesEnabled(False)
+        try:
+            self._sidebar.setStyleSheet(qss)
+            sync_widget_craft_theme(self._sidebar, norm)
 
-        for idx, btn in self._nav_by_index.items():
-            _label, icon_name, _tooltip = self._NAV_META[idx]
-            btn.setIcon(
-                get_icon(
-                    icon_name,
-                    16,
-                    theme=norm,
-                    active_color=p["icon_active"],
+            self._brand_icon_label.setPixmap(get_brand_pixmap(size=26, theme=norm))
+            self.workspace_switcher.apply_theme(norm)
+
+            for idx, btn in self._nav_by_index.items():
+                _label, icon_name, _tooltip = self._NAV_META[idx]
+                btn.setIcon(
+                    get_icon(
+                        icon_name,
+                        16,
+                        theme=norm,
+                        active_color=p["icon_active"],
+                    )
                 )
-            )
 
-        if norm == "dark":
-            self._theme_btn.setIcon(get_icon("sun", 15, theme=norm))
-            self._theme_btn.setToolTip("切换浅色模式")
-        else:
-            self._theme_btn.setIcon(get_icon("moon", 15, theme=norm))
-            self._theme_btn.setToolTip("切换深色模式")
+            if norm == "dark":
+                self._theme_btn.setIcon(get_icon("sun", 15, theme=norm))
+                self._theme_btn.setToolTip("切换浅色模式")
+            else:
+                self._theme_btn.setIcon(get_icon("moon", 15, theme=norm))
+                self._theme_btn.setToolTip("切换深色模式")
 
-        if hasattr(self, "_toast"):
-            self._toast.apply_theme(norm)
+            if hasattr(self, "_toast"):
+                self._toast.apply_theme(norm)
+
+            for idx, view in enumerate(self._views):
+                if view is None:
+                    continue
+                if idx == current_idx:
+                    self._flush_view_theme(idx, view)
+                else:
+                    self._theme_dirty_views.add(idx)
+        finally:
+            self.setUpdatesEnabled(True)
 
     def _show_toast(self, message: str, level: str) -> None:
         self._toast.show_message(message, level=level, theme=self.ctx.config.theme)
@@ -652,10 +801,67 @@ class MainWindow(QMainWindow):
             if geom.x is not None and geom.y is not None:
                 self.move(geom.x, geom.y)
             if geom.maximized:
-                self.showMaximized()
+                self.setWindowState(self.windowState() | Qt.WindowState.WindowMaximized)
 
         if not self.isMaximized():
             self._clamp_to_available_screens()
+
+    @staticmethod
+    def _classify_drop_urls(urls) -> tuple[Optional[Path], list[str]]:
+        db_candidate: Optional[Path] = None
+        import_paths: list[str] = []
+        for url in urls:
+            if not url.isLocalFile():
+                continue
+            p = Path(url.toLocalFile())
+            if p.is_file() and p.suffix.lower() in _DB_FILE_EXTENSIONS:
+                if db_candidate is None:
+                    db_candidate = p
+            elif p.is_dir() or (p.is_file() and p.suffix.lower() in SUPPORTED_DOCUMENT_EXTENSIONS):
+                import_paths.append(str(p))
+        if import_paths:
+            return None, import_paths
+        return db_candidate, []
+
+    def dragEnterEvent(self, event: QDragEnterEvent) -> None:
+        if event.mimeData().hasUrls():
+            db_path, import_paths = self._classify_drop_urls(event.mimeData().urls())
+            if db_path is not None or import_paths:
+                event.acceptProposedAction()
+                return
+        super().dragEnterEvent(event)
+
+    def dropEvent(self, event: QDropEvent) -> None:
+        if event.mimeData().hasUrls():
+            db_path, import_paths = self._classify_drop_urls(event.mimeData().urls())
+            if db_path is not None:
+                event.acceptProposedAction()
+                self._confirm_and_switch_dropped_db(db_path)
+                return
+            if import_paths:
+                event.acceptProposedAction()
+                self.switch_view(1)
+                self.import_view._on_paths_added(import_paths)
+                return
+        super().dropEvent(event)
+
+    def _confirm_and_switch_dropped_db(self, db_path: Path) -> None:
+        try:
+            if not self.ctx.db.is_memory and db_path.resolve() == Path(self.ctx.db.db_path).resolve():
+                return
+        except OSError:
+            pass
+        dlg = ScrollableDetailDialog(
+            title="切换数据库",
+            summary=f"是否切换到数据库「{db_path.name}」？",
+            detail_text=f"路径：{db_path}",
+            confirm_mode=True,
+            confirm_label="切换数据库",
+            danger=False,
+            parent=self,
+        )
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            self._on_db_selected(str(db_path))
 
     def resizeEvent(self, event: QResizeEvent) -> None:
         super().resizeEvent(event)
@@ -698,6 +904,8 @@ class MainWindow(QMainWindow):
             return
         self._is_shut_down = True
         for view in self._views:
+            if view is None:
+                continue
             shutdown_fn = getattr(view, "shutdown", None)
             if callable(shutdown_fn):
                 try:
