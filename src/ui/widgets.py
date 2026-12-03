@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import traceback
 import warnings
 from pathlib import Path
@@ -227,6 +228,7 @@ class WorkspaceSwitcher(QPushButton):
     database_selected = Signal(str)
     new_database_requested = Signal()
     open_database_requested = Signal()
+    rename_database_requested = Signal()
     open_folder_requested = Signal()
 
     def __init__(self, theme: str = "light", parent: Optional[QWidget] = None) -> None:
@@ -238,7 +240,8 @@ class WorkspaceSwitcher(QPushButton):
 
         self._theme = "dark" if theme == "dark" else "light"
         self._current_path = ""
-        self._display_name = "default"
+        self._display_name = "默认总库"
+        self._display_names: dict[str, str] = {}
         self._record_count = 0
         self._recent_paths: list[str] = []
 
@@ -318,15 +321,77 @@ class WorkspaceSwitcher(QPushButton):
         self._theme = "dark" if theme == "dark" else "light"
         self._refresh_icons()
 
+    def _resolve_item_name(self, path_str: str) -> str:
+        raw = str(path_str or "").strip()
+        if not raw:
+            return "默认总库"
+        for key in (raw, os.path.normcase(raw)):
+            if key in self._display_names:
+                return self._display_names[key]
+        if raw != ":memory:":
+            try:
+                norm_res = os.path.normcase(str(Path(raw).resolve()))
+                if norm_res in self._display_names:
+                    return self._display_names[norm_res]
+            except OSError:
+                pass
+        if raw == ":memory:":
+            return "内存数据库"
+        if Path(raw).name.lower() == "default.db":
+            return "默认总库"
+        return self._clean_stem(raw)
+
+    def _update_tooltip(self) -> None:
+        if self._current_path:
+            self.setToolTip(f"当前数据库：{self._display_name}\n{self._current_path}")
+        else:
+            self.setToolTip("切换或管理本地数据库")
+
+    def set_display_name(self, name: str) -> None:
+        cleaned = (name or "").strip()
+        if not cleaned:
+            cleaned = self._resolve_item_name(self._current_path) if self._current_path else "默认总库"
+        self._display_name = cleaned
+        if self._current_path:
+            self._display_names[self._current_path] = cleaned
+            self._display_names[os.path.normcase(self._current_path)] = cleaned
+        self._update_elided_title()
+        self._update_tooltip()
+
     def set_workspace(
         self,
         current_path: str | Path,
         record_count: int = 0,
         recent_paths: Optional[Sequence[str]] = None,
+        *,
+        current_display_name: Optional[str] = None,
+        display_names: Optional[dict[str, str]] = None,
     ) -> None:
-        cur_str = str(Path(current_path).resolve()) if current_path else ""
+        raw_cur = str(current_path).strip() if current_path else ""
+        cur_str = ":memory:" if raw_cur == ":memory:" else (str(Path(raw_cur).resolve()) if raw_cur else "")
         self._current_path = cur_str
-        self._display_name = self._clean_stem(cur_str) if cur_str else "default"
+
+        name_map: dict[str, str] = {}
+        for k, v in (display_names or {}).items():
+            ks, vs = str(k).strip(), str(v).strip()
+            if ks and vs:
+                name_map[ks] = vs
+                name_map[os.path.normcase(ks)] = vs
+                if ks != ":memory:":
+                    try:
+                        name_map[os.path.normcase(str(Path(ks).resolve()))] = vs
+                    except OSError:
+                        pass
+        self._display_names = name_map
+
+        if current_display_name and str(current_display_name).strip():
+            self._display_name = str(current_display_name).strip()
+            if cur_str:
+                self._display_names[cur_str] = self._display_name
+                self._display_names[os.path.normcase(cur_str)] = self._display_name
+        else:
+            self._display_name = self._resolve_item_name(cur_str) if cur_str else "默认总库"
+
         self._record_count = max(0, int(record_count))
 
         recents: list[str] = []
@@ -334,13 +399,13 @@ class WorkspaceSwitcher(QPushButton):
             s = str(item).strip()
             if s and not any(self._same_path(s, prev) for prev in recents):
                 recents.append(s)
-        if cur_str and not any(self._same_path(cur_str, prev) for prev in recents):
+        if cur_str and cur_str != ":memory:" and not any(self._same_path(cur_str, prev) for prev in recents):
             recents.insert(0, cur_str)
         self._recent_paths = recents
 
         self._update_elided_title()
         self._sub_label.setText(f"{self._record_count:,} 条记录")
-        self.setToolTip(f"当前数据库：{cur_str}\n点击切换或管理本地数据库" if cur_str else "点击切换或管理本地数据库")
+        self._update_tooltip()
 
     def set_record_count(self, record_count: int) -> None:
         self._record_count = max(0, int(record_count))
@@ -351,24 +416,24 @@ class WorkspaceSwitcher(QPushButton):
         menu.setMinimumWidth(max(self.width(), 232))
         p = get_palette(self._theme)
 
-        stem_counts: dict[str, int] = {}
-        for item in self._recent_paths:
-            key = self._clean_stem(item).lower()
-            stem_counts[key] = stem_counts.get(key, 0) + 1
+        item_names = [self._resolve_item_name(item) for item in self._recent_paths]
+        name_counts: dict[str, int] = {}
+        for name in item_names:
+            key = name.casefold()
+            name_counts[key] = name_counts.get(key, 0) + 1
 
         if self._recent_paths:
             hdr = QAction("最近数据库", menu)
             hdr.setEnabled(False)
             menu.addAction(hdr)
-            for item in self._recent_paths:
+            for item, name in zip(self._recent_paths, item_names):
                 path_obj = Path(item)
-                stem = self._clean_stem(item)
                 is_current = self._same_path(item, self._current_path)
                 is_unc = item.startswith(("\\\\", "//"))
                 is_missing = False if is_unc else (not is_current and not path_obj.is_file())
-                label = f"{stem}  ({path_obj.parent.name})" if stem_counts.get(stem.lower(), 0) > 1 and path_obj.parent.name else stem
+                label = f"{name} · {path_obj.parent.name}" if name_counts.get(name.casefold(), 0) > 1 and path_obj.parent.name else name
                 if is_missing:
-                    label = f"{label}  [缺失]"
+                    label = f"{label} [缺失]"
                 act = QAction(label, menu)
                 act.setCheckable(True)
                 act.setChecked(is_current)
@@ -382,6 +447,7 @@ class WorkspaceSwitcher(QPushButton):
         for icon_name, label, sig in (
             ("plus", "新建数据库...", self.new_database_requested),
             ("folder-open", "打开本地数据库...", self.open_database_requested),
+            ("edit", "重命名数据库...", self.rename_database_requested),
             ("external-link", "打开所在目录", self.open_folder_requested),
         ):
             act = QAction(get_icon(icon_name, 15, theme=self._theme), label, menu)
