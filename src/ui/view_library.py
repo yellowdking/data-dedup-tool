@@ -4,25 +4,13 @@ from __future__ import annotations
 
 from pathlib import Path
 from typing import Any, Optional
+import warnings
 
-from PySide6.QtCore import QPoint, QSize, Qt, QTimer
+from PySide6.QtCore import QEvent, QPoint, QSize, Qt, QTimer
 from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (
-    QAbstractItemView,
-    QComboBox,
-    QDialog,
-    QFileDialog,
-    QFrame,
-    QHBoxLayout,
-    QLabel,
-    QLineEdit,
-    QMenu,
-    QPushButton,
-    QSizePolicy,
-    QStackedWidget,
-    QTableView,
-    QVBoxLayout,
-    QWidget,
+    QAbstractItemView, QComboBox, QDialog, QFileDialog, QFrame, QHBoxLayout, QLabel, QLineEdit,
+    QMenu, QPushButton, QSizePolicy, QStackedWidget, QTableView, QVBoxLayout, QWidget,
 )
 
 from src.core.database import DatabaseError
@@ -32,15 +20,9 @@ from src.ui.app_context import AppContext
 from src.ui.delegates import enhance_table_view
 from src.ui.icons import get_icon
 from src.ui.library_dialogs import (
-    BatchHistoryDialog,
-    DeleteConfirmDialog,
-    RecordEditDialog,
-    collect_trashable_paths,
-    find_main_window as _find_main_window,
-    format_delete_result_message,
-    move_paths_to_trash,
-    open_local_folder_safely,
-    stop_worker_safely as _stop_worker_safely,
+    BatchHistoryDialog, DeleteConfirmDialog, RecordEditDialog, collect_trashable_paths,
+    find_main_window as _find_main_window, format_delete_result_message, move_paths_to_trash,
+    open_local_folder_safely, stop_worker_safely as _stop_worker_safely,
 )
 from src.ui.table_copy import TableCopyHelper
 from src.ui.table_header import TableHeaderManager
@@ -53,15 +35,8 @@ __all__ = ["LibraryView", "RecordEditDialog", "BatchHistoryDialog", "open_local_
 PAGE_SIZE = 500
 
 _LIB_SORT_COL_MAP: dict[int, str] = {
-    0: "canonical_code",
-    1: "prefix",
-    2: "tags",
-    3: "part",
-    4: "file_name",
-    5: "source_name",
-    6: "file_size",
-    8: "created_at",
-    9: "id",
+    0: "canonical_code", 1: "prefix", 2: "tags", 3: "part", 4: "file_name",
+    5: "source_name", 6: "file_size", 8: "created_at", 9: "id",
 }
 
 
@@ -91,6 +66,7 @@ class LibraryView(QWidget):
 
         self._load_gen: int = 0
         self._load_worker: Optional[WorkerThread] = None
+        self._retiring_workers: list[WorkerThread] = []
         self._export_worker: Optional[WorkerThread] = None
         self._delete_worker: Optional[WorkerThread] = None
 
@@ -108,6 +84,28 @@ class LibraryView(QWidget):
         self.ctx.settings_changed.connect(self._on_settings_changed)
         self.refresh_all()
 
+    @staticmethod
+    def _mk_btn(
+        text: str, parent: QWidget, *, variant: str = "", compact: bool = False,
+        icon_sz: int = 0, fixed_sz: int = 0, visible: bool = True, enabled: bool = True, slot: Any = None,
+    ) -> QPushButton:
+        b = QPushButton(text, parent)
+        if variant:
+            b.setProperty("variant", variant)
+        if compact:
+            b.setProperty("compact", True)
+        if icon_sz:
+            b.setIconSize(QSize(icon_sz, icon_sz))
+        if fixed_sz:
+            b.setProperty("iconOnly", True)
+            b.setFixedSize(fixed_sz, fixed_sz)
+        b.setCursor(Qt.CursorShape.PointingHandCursor)
+        b.setVisible(visible)
+        b.setEnabled(enabled)
+        if slot is not None:
+            b.clicked.connect(slot)
+        return b
+
     def _setup_ui(self) -> None:
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
@@ -115,37 +113,19 @@ class LibraryView(QWidget):
 
         # 1. Slim 48px PageHeaderBar
         self._header = PageHeaderBar("数据总库", parent=self)
-        self._dup_pill_btn = QPushButton("", self._header)
+        self._dup_pill_btn = self._mk_btn("", self._header, visible=False, slot=self._go_to_duplicates)
         self._dup_pill_btn.setProperty("metricPill", "warning")
-        self._dup_pill_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._dup_pill_btn.setVisible(False)
-        self._dup_pill_btn.clicked.connect(self._go_to_duplicates)
         self._header.add_meta_widget(self._dup_pill_btn)
 
-        self._batch_btn = QPushButton("批次历史", self._header)
-        self._batch_btn.setProperty("variant", "ghost")
-        self._batch_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._batch_btn.setIconSize(QSize(15, 15))
-        self._batch_btn.clicked.connect(self._open_batch_history)
-        self._header.add_action_widget(self._batch_btn)
-
-        self._refresh_btn = QPushButton("刷新", self._header)
-        self._refresh_btn.setProperty("variant", "ghost")
-        self._refresh_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._refresh_btn.setIconSize(QSize(15, 15))
-        self._refresh_btn.clicked.connect(self.refresh_all)
-        self._header.add_action_widget(self._refresh_btn)
-
-        self._export_btn = QPushButton("导出", self._header)
-        self._export_btn.setProperty("variant", "primary")
-        self._export_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._export_btn.setIconSize(QSize(15, 15))
+        self._batch_btn = self._mk_btn("批次历史", self._header, variant="ghost", icon_sz=15, slot=self._open_batch_history)
+        self._refresh_btn = self._mk_btn("刷新", self._header, variant="ghost", icon_sz=15, slot=self.refresh_all)
+        self._export_btn = self._mk_btn("导出", self._header, variant="primary", icon_sz=15)
         export_menu = QMenu(self._export_btn)
-        export_menu.addAction("导出 Excel", lambda: self._export("xlsx"))
-        export_menu.addAction("导出 CSV", lambda: self._export("csv"))
-        export_menu.addAction("导出编码清单", lambda: self._export("txt"))
+        for lbl, fmt in (("导出 Excel", "xlsx"), ("导出 CSV", "csv"), ("导出编码清单", "txt")):
+            export_menu.addAction(lbl, lambda f=fmt: self._export(f))
         self._export_btn.setMenu(export_menu)
-        self._header.add_action_widget(self._export_btn)
+        for b in (self._batch_btn, self._refresh_btn, self._export_btn):
+            self._header.add_action_widget(b)
         root.addWidget(self._header)
 
         body = QWidget(self)
@@ -163,29 +143,24 @@ class LibraryView(QWidget):
         self._table.customContextMenuRequested.connect(self._show_context_menu)
         self._table.doubleClicked.connect(self._on_row_double_clicked)
 
-        self._delegate = enhance_table_view(
-            self._table, theme=self.ctx.config.theme, on_code_copied=self._on_inline_code_copied
-        )
-        self._header_manager = TableHeaderManager.attach(
-            self._table, "library_main", RecordTableModel.COLUMN_SPECS, self.ctx
-        )
+        self._delegate = enhance_table_view(self._table, theme=self.ctx.config.theme, on_code_copied=self._on_inline_code_copied)
+        self._header_manager = TableHeaderManager.attach(self._table, "library_main", RecordTableModel.COLUMN_SPECS, self.ctx)
         self._copy_helper = TableCopyHelper(
-            self._table,
-            self.ctx,
-            header_manager=self._header_manager,
-            code_column=0,
-            name_column=4,
-            code_extractor=self._extract_row_code,
-            name_extractor=self._extract_row_name,
-            path_extractor=self._extract_row_path,
-            default_ctrl_c_mode="code",
-            install_shortcuts=True,
+            self._table, self.ctx, header_manager=self._header_manager, code_column=0, name_column=4,
+            code_extractor=self._extract_row_code, name_extractor=self._extract_row_name,
+            path_extractor=self._extract_row_path, default_ctrl_c_mode="code", install_shortcuts=True,
         )
         self._table.selectionModel().selectionChanged.connect(self._on_selection_changed)
 
-        self._sc_delete = QShortcut(QKeySequence(Qt.Key.Key_Delete), self._table)
-        self._sc_delete.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
-        self._sc_delete.activated.connect(self._delete_current_selection)
+        for attr, key, fn in (
+            ("_sc_delete", Qt.Key.Key_Delete, self._delete_current_selection),
+            ("_sc_edit", Qt.Key.Key_Return, self._edit_current_selection),
+        ):
+            sc = QShortcut(QKeySequence(key), self._table)
+            sc.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+            sc.activated.connect(fn)
+            setattr(self, attr, sc)
+        self._table.installEventFilter(self)
 
         # 3. Compact 2-row borderless toolbar (prevents clipping at 960x620 & 150% DPI)
         toolbar = QFrame(body)
@@ -202,37 +177,24 @@ class LibraryView(QWidget):
         self._search_input.setClearButtonEnabled(True)
         self._search_input.setMinimumWidth(160)
         self._search_action = self._search_input.addAction(
-            get_icon("search", 15, theme=self.ctx.config.theme),
-            QLineEdit.ActionPosition.LeadingPosition,
+            get_icon("search", 15, theme=self.ctx.config.theme), QLineEdit.ActionPosition.LeadingPosition,
         )
         self._search_input.setPlaceholderText("搜索...")
-        self._search_input.textChanged.connect(lambda _: self._search_timer.start())
+        self._search_input.textChanged.connect(self._on_search_text_changed)
+        self._search_input.returnPressed.connect(self._flush_search_now)
+        self._search_input.installEventFilter(self)
         tb_row1.addWidget(self._search_input, 1)
 
         self._copy_btn = self._copy_helper.create_copy_split_button(
-            parent=toolbar,
-            primary_variant=False,
-            all_label="复制全部编码",
-            selected_label="复制选中编码",
+            parent=toolbar, primary_variant=False, all_label="复制全部编码", selected_label="复制选中编码",
         )
         self._copy_btn.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         tb_row1.addWidget(self._copy_btn)
 
-        self._delete_btn = QPushButton("删除选中", toolbar)
+        self._delete_btn = self._mk_btn("删除选中", toolbar, icon_sz=15, enabled=False, slot=self._delete_current_selection)
         self._delete_btn.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
-        self._delete_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._delete_btn.setIconSize(QSize(15, 15))
-        self._delete_btn.setEnabled(False)
-        self._delete_btn.clicked.connect(self._delete_current_selection)
+        self._col_btn = self._mk_btn("", toolbar, variant="ghost", icon_sz=16, fixed_sz=32, slot=self._open_column_menu)
         tb_row1.addWidget(self._delete_btn)
-
-        self._col_btn = QPushButton(toolbar)
-        self._col_btn.setProperty("variant", "ghost")
-        self._col_btn.setProperty("iconOnly", True)
-        self._col_btn.setFixedSize(32, 32)
-        self._col_btn.setIconSize(QSize(16, 16))
-        self._col_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._col_btn.clicked.connect(self._open_column_menu)
         tb_row1.addWidget(self._col_btn)
         tb_outer.addLayout(tb_row1)
 
@@ -240,35 +202,20 @@ class LibraryView(QWidget):
         tb_row2.setContentsMargins(0, 0, 0, 0)
         tb_row2.setSpacing(6)
 
-        self._filter_combo = QComboBox(toolbar)
-        self._filter_combo.setMinimumWidth(108)
-        self._filter_combo.setMaximumWidth(160)
+        self._filter_combo, self._prefix_combo, self._source_combo = (QComboBox(toolbar) for _ in range(3))
         self._populate_filter_combo()
-        self._filter_combo.currentIndexChanged.connect(lambda _: self._on_filter_changed())
-        tb_row2.addWidget(self._filter_combo)
-
-        self._prefix_combo = QComboBox(toolbar)
-        self._prefix_combo.setMinimumWidth(108)
-        self._prefix_combo.setMaximumWidth(180)
         self._prefix_combo.addItem("全部前缀", "")
-        self._prefix_combo.currentIndexChanged.connect(lambda _: self._on_filter_changed())
-        tb_row2.addWidget(self._prefix_combo)
-
-        self._source_combo = QComboBox(toolbar)
-        self._source_combo.setMinimumWidth(108)
-        self._source_combo.setMaximumWidth(200)
         self._source_combo.addItem("全部来源", "")
-        self._source_combo.currentIndexChanged.connect(lambda _: self._on_filter_changed())
-        tb_row2.addWidget(self._source_combo)
+        for cmb, max_w in ((self._filter_combo, 160), (self._prefix_combo, 180), (self._source_combo, 200)):
+            cmb.setMinimumWidth(108)
+            cmb.setMaximumWidth(max_w)
+            cmb.currentIndexChanged.connect(lambda _: self._on_filter_changed())
+            tb_row2.addWidget(cmb)
 
-        self._batch_chip_btn = QPushButton("", toolbar)
-        self._batch_chip_btn.setProperty("variant", "ghost")
-        self._batch_chip_btn.setProperty("compact", True)
-        self._batch_chip_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._batch_chip_btn.setVisible(False)
-        self._batch_chip_btn.clicked.connect(self._clear_batch_filter)
+        self._batch_chip_btn = self._mk_btn("", toolbar, variant="ghost", compact=True, visible=False, slot=self._clear_batch_filter)
+        self._reset_filter_btn = self._mk_btn("重置", toolbar, variant="ghost", compact=True, visible=False, slot=self._reset_filters)
         tb_row2.addWidget(self._batch_chip_btn)
-
+        tb_row2.addWidget(self._reset_filter_btn)
         tb_row2.addStretch(1)
         tb_outer.addLayout(tb_row2)
         body_layout.addWidget(toolbar)
@@ -277,12 +224,8 @@ class LibraryView(QWidget):
         self._body_stack = QStackedWidget(body)
         self._body_stack.addWidget(self._table)
         self._empty_state = EmptyStateWidget(
-            icon_name="database",
-            title="当前数据库为空",
-            subtitle="尚未入库任何记录",
-            icon_tone="default",
-            theme=self.ctx.config.theme,
-            parent=body,
+            icon_name="database", title="当前数据库为空", subtitle="尚未入库任何记录",
+            icon_tone="default", theme=self.ctx.config.theme, parent=body,
         )
         self._body_stack.addWidget(self._empty_state)
         body_layout.addWidget(self._body_stack, 1)
@@ -296,26 +239,13 @@ class LibraryView(QWidget):
         footer.addWidget(self._footer_label)
         footer.addStretch(1)
 
-        self._btn_prev_page = QPushButton("上一页", body)
-        self._btn_prev_page.setProperty("variant", "ghost")
-        self._btn_prev_page.setProperty("compact", True)
-        self._btn_prev_page.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._btn_prev_page.setEnabled(False)
-        self._btn_prev_page.clicked.connect(self._go_prev_page)
-        footer.addWidget(self._btn_prev_page)
-
+        self._btn_prev_page = self._mk_btn("上一页", body, variant="ghost", compact=True, enabled=False, slot=self._go_prev_page)
         self._page_label = QLabel("1/1", body)
         self._page_label.setProperty("role", "muted")
         self._page_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        footer.addWidget(self._page_label)
-
-        self._btn_next_page = QPushButton("下一页", body)
-        self._btn_next_page.setProperty("variant", "ghost")
-        self._btn_next_page.setProperty("compact", True)
-        self._btn_next_page.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._btn_next_page.setEnabled(False)
-        self._btn_next_page.clicked.connect(self._go_next_page)
-        footer.addWidget(self._btn_next_page)
+        self._btn_next_page = self._mk_btn("下一页", body, variant="ghost", compact=True, enabled=False, slot=self._go_next_page)
+        for w in (self._btn_prev_page, self._page_label, self._btn_next_page):
+            footer.addWidget(w)
 
         body_layout.addLayout(footer)
         root.addWidget(body, 1)
@@ -327,10 +257,29 @@ class LibraryView(QWidget):
         self._search_timer.stop()
         _stop_worker_safely(self._load_worker)
         self._load_worker = None
+        for w in list(self._retiring_workers):
+            _stop_worker_safely(w)
+        self._retiring_workers.clear()
         _stop_worker_safely(self._export_worker)
         self._export_worker = None
         _stop_worker_safely(self._delete_worker)
         self._delete_worker = None
+
+    def eventFilter(self, obj: Any, event: Any) -> bool:
+        if event.type() == QEvent.Type.KeyPress:
+            if obj is self._search_input and event.key() == Qt.Key.Key_Escape:
+                if self._search_input.text():
+                    self._search_timer.stop()
+                    self._search_input.blockSignals(True)
+                    self._search_input.clear()
+                    self._search_input.blockSignals(False)
+                    self._on_filter_changed()
+                return True
+            if obj is self._table and event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+                if not event.modifiers():
+                    self._edit_current_selection()
+                    return True
+        return super().eventFilter(obj, event)
 
     def shutdown(self) -> None:
         self._header_manager.flush()
@@ -419,6 +368,27 @@ class LibraryView(QWidget):
     def _on_db_about_to_switch(self) -> None:
         self.cancel_active_workers()
 
+    def _has_active_filters(self) -> bool:
+        return bool(
+            self._search_input.text().strip()
+            or (self._filter_combo.currentData() or "all") != "all"
+            or (self._prefix_combo.currentData() or "")
+            or (self._source_combo.currentData() or "")
+            or self._active_batch_id is not None
+        )
+
+    def _sync_reset_btn(self) -> None:
+        self._reset_filter_btn.setVisible(self._has_active_filters())
+
+    def _on_search_text_changed(self, _text: str = "") -> None:
+        self._sync_reset_btn()
+        self._search_timer.start()
+
+    def _flush_search_now(self) -> None:
+        if self._search_timer.isActive():
+            self._search_timer.stop()
+        self._on_filter_changed()
+
     def _clear_filters_ui(self) -> None:
         self._search_timer.stop()
         self._current_page = 1
@@ -432,9 +402,22 @@ class LibraryView(QWidget):
             w.blockSignals(True)
             fn()
             w.blockSignals(False)
+        self._sync_reset_btn()
 
     def _on_db_switched(self, _db_path: str) -> None:
         self._clear_filters_ui()
+        self._total_db_records = 0
+        self._total_matching = 0
+        self._total_pages = 1
+        self._current_page = 1
+        self._model.set_records([], duplicate_codes=set())
+        self._copy_helper.update_split_buttons()
+        self._dup_pill_btn.setVisible(False)
+        self._header.set_metrics(["加载中..."])
+        self._update_footer()
+        self._footer_label.setText("正在加载...")
+        self._body_stack.setCurrentIndex(0)
+        self._empty_mode = ""
         if not self.isVisible():
             self._dirty = True
             return
@@ -471,6 +454,8 @@ class LibraryView(QWidget):
         if refresh:
             self._current_page = 1
             self.refresh_table()
+        else:
+            self._sync_reset_btn()
 
     def _clear_batch_filter(self) -> None:
         self._set_batch_filter(None, refresh=True)
@@ -481,6 +466,7 @@ class LibraryView(QWidget):
         dlg.exec()
 
     def _on_filter_changed(self) -> None:
+        self._sync_reset_btn()
         self._current_page = 1
         self.refresh_table()
 
@@ -519,59 +505,36 @@ class LibraryView(QWidget):
 
     def _start_load_worker(self, *, reload_facets: bool) -> None:
         self._load_gen += 1
-        gen = self._load_gen
-        expected_db = str(self.ctx.db.db_path)
-        params = self._current_query_params()
-        requested_page = max(1, self._current_page)
+        gen, expected_db = self._load_gen, str(self.ctx.db.db_path)
+        params, requested_page = self._current_query_params(), max(1, self._current_page)
+        filter_kw = {k: params[k] for k in ("search", "filter_mode", "prefix", "source_name", "batch_id")}
 
-        if self._load_worker is not None:
-            _stop_worker_safely(self._load_worker, timeout_ms=150)
+        if (prev := self._load_worker) is not None:
             self._load_worker = None
+            self._retire_load_worker(prev, timeout_ms=150)
 
         def _task() -> dict[str, Any]:
             db = self.ctx.db
-            total_matching = db.count_records(
-                search=params["search"],
-                filter_mode=params["filter_mode"],
-                prefix=params["prefix"],
-                source_name=params["source_name"],
-                batch_id=params["batch_id"],
-            )
+            total_matching = db.count_records(**filter_kw)
             total_pages = max(1, (total_matching + PAGE_SIZE - 1) // PAGE_SIZE)
             page = min(requested_page, total_pages)
-            offset = (page - 1) * PAGE_SIZE
             records = db.query_records(
-                search=params["search"],
-                filter_mode=params["filter_mode"],
-                prefix=params["prefix"],
-                source_name=params["source_name"],
-                batch_id=params["batch_id"],
-                sort_by=params["sort_by"],
-                sort_desc=params["sort_desc"],
-                limit=PAGE_SIZE,
-                offset=offset,
+                **filter_kw, sort_by=params["sort_by"], sort_desc=params["sort_desc"],
+                limit=PAGE_SIZE, offset=(page - 1) * PAGE_SIZE,
             )
             codes = [r.canonical_code for r in records if r.canonical_code]
             code_counts = db.get_code_counts_for_codes(codes) if codes else {}
-            stats = db.get_stats()
-            prefixes = db.get_distinct_prefixes() if reload_facets else None
-            sources = db.get_distinct_sources() if reload_facets else None
             return {
-                "total_matching": total_matching,
-                "total_pages": total_pages,
-                "page": page,
-                "records": records,
-                "dup_codes": {k for k, v in code_counts.items() if v > 1},
-                "stats": stats,
-                "prefixes": prefixes,
-                "sources": sources,
+                "total_matching": total_matching, "total_pages": total_pages, "page": page,
+                "records": records, "dup_codes": {k for k, v in code_counts.items() if v > 1},
+                "stats": db.get_stats(),
+                "prefixes": db.get_distinct_prefixes() if reload_facets else None,
+                "sources": db.get_distinct_sources() if reload_facets else None,
             }
 
         worker = WorkerThread(_task, parent=self)
         self._load_worker = worker
-        worker.succeeded.connect(
-            lambda data, g=gen, dbp=expected_db: self._on_load_succeeded(g, dbp, data)
-        )
+        worker.succeeded.connect(lambda data, g=gen, dbp=expected_db: self._on_load_succeeded(g, dbp, data))
         worker.failed.connect(lambda err, g=gen, dbp=expected_db: self._on_load_failed(g, dbp, err))
         worker.finished.connect(lambda w=worker: self._on_load_finished(w))
         worker.start()
@@ -609,9 +572,32 @@ class LibraryView(QWidget):
             return
         ScrollableDetailDialog("读取数据总库失败", "查询记录时发生错误：", detail, parent=self).exec()
 
+    def _retire_load_worker(self, worker: WorkerThread, *, timeout_ms: int = 150) -> None:
+        if worker not in self._retiring_workers:
+            self._retiring_workers.append(worker)
+        worker.cancel()
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            for sig_name in ("progress", "succeeded", "failed", "cancelled"):
+                if (sig := getattr(worker, sig_name, None)) is not None:
+                    try:
+                        sig.disconnect()
+                    except (RuntimeError, TypeError):
+                        pass
+        try:
+            if worker.isRunning():
+                worker.wait(timeout_ms)
+            still_running = worker.isRunning()
+        except RuntimeError:
+            still_running = False
+        if not still_running and worker in self._retiring_workers:
+            self._retiring_workers.remove(worker)
+
     def _on_load_finished(self, worker: WorkerThread) -> None:
         if self._load_worker is worker:
             self._load_worker = None
+        if worker in self._retiring_workers:
+            self._retiring_workers.remove(worker)
 
     @staticmethod
     def _sync_combo_options(combo: QComboBox, all_label: str, items: list[str]) -> None:
@@ -711,7 +697,9 @@ class LibraryView(QWidget):
         if path:
             try:
                 self.ctx.switch_database(path)
-                self.ctx.notify(f"已打开：{Path(path).stem}", "success")
+                fn = getattr(self.ctx, "get_db_display_name", None)
+                disp = fn(path) if callable(fn) else Path(path).stem
+                self.ctx.notify(f"已打开：{disp}", "success")
             except Exception as exc:
                 ScrollableDetailDialog("打开数据库失败", str(exc), parent=self).exec()
 
@@ -742,6 +730,18 @@ class LibraryView(QWidget):
     def _on_row_double_clicked(self, index) -> None:
         if index.isValid() and (rec := self._model.record_at(index.row())) is not None:
             self._open_edit_dialog(rec)
+
+    def _edit_current_selection(self) -> None:
+        records = self._selected_records()
+        if not records:
+            return
+        idx = self._table.currentIndex()
+        sel_model = self._table.selectionModel()
+        if idx.isValid() and sel_model is not None and sel_model.isRowSelected(idx.row(), idx.parent()):
+            if (rec := self._model.record_at(idx.row())) is not None:
+                self._open_edit_dialog(rec)
+                return
+        self._open_edit_dialog(records[0])
 
     def _open_edit_dialog(self, record: DataRecord) -> None:
         dlg = RecordEditDialog(
@@ -819,16 +819,12 @@ class LibraryView(QWidget):
             preview.append(f"... 共 {len(records)} 条")
 
         dlg = DeleteConfirmDialog(
-            title="确认删除",
-            summary=f"确定删除选中的 {len(ids)} 条记录？",
-            detail_text="\n".join(preview),
-            confirm_label=f"删除 ({len(ids)})",
-            trash_paths=trash_paths,
-            parent=self,
+            title="确认删除", summary=f"确定删除选中的 {len(ids)} 条记录？",
+            detail_text="\n".join(preview), confirm_label=f"删除 ({len(ids)})",
+            trash_paths=trash_paths, parent=self,
         )
         if dlg.exec() != QDialog.DialogCode.Accepted:
             return
-
         move_to_trash = dlg.should_move_to_trash()
         self._table.setEnabled(False)
         self._delete_btn.setEnabled(False)
@@ -837,10 +833,7 @@ class LibraryView(QWidget):
 
         def _task() -> tuple[int, int, list[str]]:
             deleted = self.ctx.db.delete_records(ids)
-            trashed = 0
-            failed: list[str] = []
-            if move_to_trash and trash_paths:
-                trashed, failed = move_paths_to_trash(trash_paths)
+            trashed, failed = move_paths_to_trash(trash_paths) if (move_to_trash and trash_paths) else (0, [])
             return deleted, trashed, failed
 
         worker = WorkerThread(_task, parent=self)
@@ -901,20 +894,9 @@ class LibraryView(QWidget):
 
         def _task() -> str:
             db = self.ctx.db
-            records = db.query_records(
-                search=params["search"],
-                filter_mode=params["filter_mode"],
-                prefix=params["prefix"],
-                source_name=params["source_name"],
-                batch_id=params["batch_id"],
-                sort_by=params["sort_by"],
-                sort_desc=params["sort_desc"],
-                limit=None,
-            )
+            records = db.query_records(**params, limit=None)
             if fmt == "xlsx":
-                export_records_excel(
-                    records, save_path, code_counts=db.get_code_counts(), stats=db.get_stats()
-                )
+                export_records_excel(records, save_path, code_counts=db.get_code_counts(), stats=db.get_stats())
             elif fmt == "csv":
                 export_records_csv(records, save_path, code_counts=db.get_code_counts())
             else:
