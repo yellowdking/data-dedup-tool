@@ -44,6 +44,7 @@ _DWM_BLEND_CACHE_PROP = "_win32_dwm_blend_cache"
 _DWM_CORNER_PROP = "_win32_dwm_corner_done"
 _DWMAPI_CACHE: Optional[object] = None
 _USER32_CACHE: Optional[object] = None
+_GDI32_CACHE: Optional[object] = None
 
 
 def _hex_to_rgb(hex_color: str) -> tuple[int, int, int]:
@@ -138,6 +139,38 @@ def _load_win32_dlls() -> tuple[Optional[object], Optional[object]]:
         return dwmapi, user32
     except Exception:
         return None, None
+
+
+def _load_gdi32_dll() -> Optional[object]:
+    """Lazily initialize 64-bit safe ``gdi32`` ctypes handle."""
+    global _GDI32_CACHE
+    if sys.platform != "win32":
+        return None
+    if _GDI32_CACHE is not None:
+        return _GDI32_CACHE
+    try:
+        from ctypes import wintypes
+
+        gdi32 = ctypes.WinDLL("gdi32")
+        gdi32.GdiFlush.argtypes = []
+        gdi32.GdiFlush.restype = wintypes.BOOL
+        _GDI32_CACHE = gdi32
+        return gdi32
+    except Exception:
+        return None
+
+
+def flush_win32_gdi() -> bool:
+    """Flush pending Win32 GDI batches (``QWindowsBackingStore`` ``BitBlt``) to DXGI."""
+    if not is_windows_native_platform():
+        return False
+    gdi32 = _load_gdi32_dll()
+    if gdi32 is None:
+        return False
+    try:
+        return bool(gdi32.GdiFlush())  # type: ignore[attr-defined]
+    except Exception:
+        return False
 
 
 def _is_styleable_window(widget: QWidget) -> bool:

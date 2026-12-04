@@ -28,7 +28,7 @@ if not getattr(sys, "frozen", False):
 
 from PySide6.QtCore import QLockFile, QObject, Qt, QThread, Signal
 from PySide6.QtGui import QIcon
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QWidget
 
 from src.core.config import APP_NAME, ConfigManager
 from src.ui.app_context import AppContext
@@ -206,14 +206,14 @@ def _acquire_single_instance_lock(data_dir: Path) -> Optional[QLockFile]:
     return lock if lock.tryLock(100) else None
 
 
-def _sync_global_craft_theme(theme: str) -> None:
+def _sync_global_craft_theme(theme: str, exclude_widget: Optional[QWidget] = None) -> None:
     """Keep AppProxyStyle, native QPalette/popups, and Win32 DWM titlebars in sync."""
     norm = "dark" if theme == "dark" else "light"
     sync_app_style_theme(norm)
     app = QApplication.instance()
     if isinstance(app, QApplication):
         sync_app_palette_and_popups(app, norm)
-    sync_win32_theme(norm)
+    sync_win32_theme(norm, exclude_widget=exclude_widget)
 
 
 def _configure_app_craft(app: QApplication, theme: str = "light", *, preset: Optional[str] = None, density: Optional[str] = None) -> None:
@@ -278,7 +278,7 @@ def _run_smoke_test(app: QApplication, data_dir_arg: str = "", db_arg: str = "",
         _configure_app_craft(app, theme=cfg_mgr.config.theme, preset=cfg_mgr.config.ui_preset, density=cfg_mgr.config.table_density)
 
         ctx = AppContext(config_manager=cfg_mgr)
-        ctx.theme_changed.connect(_sync_global_craft_theme)
+        _sync_global_craft_theme(ctx.config.theme)
         window = MainWindow(ctx)
         app.processEvents()
         window.close()
@@ -370,7 +370,6 @@ def main(argv: Optional[list[str]] = None) -> int:
 
         ctx = AppContext(config_manager=cfg_mgr)
         _sync_global_craft_theme(ctx.config.theme)
-        ctx.theme_changed.connect(_sync_global_craft_theme)
         window = MainWindow(ctx)
         app.aboutToQuit.connect(window.shutdown)
         window.show()
