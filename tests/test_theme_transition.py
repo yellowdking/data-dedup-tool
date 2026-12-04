@@ -1,5 +1,5 @@
-"""Tests for v2.4.0 120ms OutQuad dissolve, scoped QSS, sliced QSS builders,
-QComboBox Fusion bevel fix, and Win32 DWM blend.
+"""Tests for v2.4.1 88ms lockstep OutQuad dissolve, synchronous central QPalette,
+scoped QSS, sliced QSS builders, QComboBox Fusion bevel fix, and Win32 DWM blend.
 """
 
 from __future__ import annotations
@@ -12,8 +12,8 @@ from typing import Callable
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import pytest
-from PySide6.QtCore import Qt
-from PySide6.QtGui import QColor, QImage, QPixmap, QStandardItemModel
+from PySide6.QtCore import QEvent, QPointF, Qt
+from PySide6.QtGui import QColor, QImage, QMouseEvent, QPalette, QPixmap, QStandardItemModel
 from PySide6.QtWidgets import (
     QApplication, QComboBox, QFrame, QHBoxLayout, QLabel, QPushButton, QTableView, QVBoxLayout, QWidget,
 )
@@ -148,14 +148,12 @@ def _sample_host(w: int, h: int) -> tuple[QWidget, Callable[[str], None]]:
     return host, _apply
 
 
-# ======================================================================
-# 1. 120ms OutQuad Single-Snapshot Dissolve & Zero Radial Variance
-# ======================================================================
+# 1. 88ms OutQuad Single-Snapshot Dissolve & Zero Radial Variance
 
 
 @pytest.mark.parametrize("size", [(960, 620), (1281, 801)])
 def test_dissolve_single_snapshot_monotonic_and_zero_radial_variance(qapp: QApplication, size: tuple[int, int]) -> None:
-    assert _DISSOLVE_DURATION_MS == 120 and ThemeTransitionOverlay is _DissolveOverlay
+    assert _DISSOLVE_DURATION_MS == 88 and ThemeTransitionOverlay is _DissolveOverlay
     assert "QRadialGradient" not in Path(theme_transition.__file__).read_text(encoding="utf-8")
 
     w, h = size
@@ -236,7 +234,7 @@ def test_mainwindow_force_animate_dissolve_and_finish(qapp: QApplication, tmp_pa
 
         win._toggle_theme()
         ctrl = win._theme_transition
-        assert ctrl.is_running and ctrl._duration_ms == 120
+        assert ctrl.is_running and ctrl._duration_ms == 88
         assert isinstance(ctrl._overlay, _DissolveOverlay)
         assert ctrl._overlay.isVisible() and ctrl._overlay.geometry() == win._central.rect()
 
@@ -247,7 +245,7 @@ def test_mainwindow_force_animate_dissolve_and_finish(qapp: QApplication, tmp_pa
         assert _mismatch(t1_img, _argb(win._central.grab())) == 0
 
         win.ctx.set_ui_preset("fluent")
-        assert ctrl.is_running and ctrl._duration_ms == 120
+        assert ctrl.is_running and ctrl._duration_ms == 88
         assert _wait_until(lambda: not ctrl.is_running)
         assert ctrl._overlay is None and win._central.findChildren(_DissolveOverlay) == []
         live_fluent = _argb(win._central.grab())
@@ -260,9 +258,7 @@ def test_mainwindow_force_animate_dissolve_and_finish(qapp: QApplication, tmp_pa
         _pe()
 
 
-# ======================================================================
 # 2. Rapid 6x Mid-Flight Toggle Reversals
-# ======================================================================
 
 
 def test_rapid_six_mid_flight_toggle_reversals(qapp: QApplication, tmp_path: Path) -> None:
@@ -306,9 +302,7 @@ def test_rapid_six_mid_flight_toggle_reversals(qapp: QApplication, tmp_path: Pat
         _pe()
 
 
-# ======================================================================
 # 3 & 4. Immediate abort()/cancel() & Offscreen/Hidden Default Bypass
-# ======================================================================
 
 
 def test_mainwindow_abort_on_resize_hide_and_shutdown(qapp: QApplication, tmp_path: Path) -> None:
@@ -365,9 +359,7 @@ def test_offscreen_and_hidden_default_bypass(qapp: QApplication, tmp_path: Path)
         _pe()
 
 
-# ======================================================================
 # 5. Mocked Win11 & Win10 blend_win32_window_theme + sync_win32_theme
-# ======================================================================
 
 
 def _mock_win32(monkeypatch: pytest.MonkeyPatch, build: int):
@@ -462,9 +454,7 @@ def test_win32_blend_mocked_win10_single_swp_framechanged_and_exclude_widget(
         _pe()
 
 
-# ======================================================================
 # 6. AppContext defer_save=True 300ms Debounce Coalescing & close() Flush
-# ======================================================================
 
 
 def test_app_context_defer_save_debounce_and_close_flush(qapp: QApplication, tmp_path: Path) -> None:
@@ -500,9 +490,7 @@ def test_app_context_defer_save_debounce_and_close_flush(qapp: QApplication, tmp
         _pe()
 
 
-# ======================================================================
 # 7. apply_scoped_view_stylesheet across Compare / Tables / Settings / Import
-# ======================================================================
 
 
 def test_scoped_view_stylesheet_compare_and_settings(qapp: QApplication, tmp_path: Path) -> None:
@@ -593,9 +581,7 @@ def test_scoped_view_stylesheet_tables_and_import(qapp: QApplication, tmp_path: 
         _close_views(ctx, tbl_v, imp_v)
 
 
-# ======================================================================
 # 8. QComboBox Fusion Bevel Regression at 1.0x & 1.5x DPI
-# ======================================================================
 
 
 @pytest.mark.parametrize("scale", [1.0, 1.5])
@@ -640,9 +626,7 @@ def test_combobox_fusion_bevel_no_leak_pixels(qapp: QApplication, scale: float, 
         _pe()
 
 
-# ======================================================================
 # 9. Sliced QSS Builders & Backward-Compatible build_stylesheet
-# ======================================================================
 
 
 def test_sliced_qss_builders_and_backward_compatible_full_stylesheet() -> None:
@@ -706,4 +690,68 @@ def test_density_noop_and_reduced_motion_bypass(qapp: QApplication, monkeypatch:
         ctrl.cancel()
         host.close()
         host.deleteLater()
+        _pe()
+
+
+def test_lockstep_repaint_strictly_precedes_dwm_on_every_step(
+    qapp: QApplication, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    host, apply_fn = _sample_host(640, 400)
+    ctrl, events = ThemeTransitionController(host), []
+    orig_ov, orig_host = _DissolveOverlay.repaint, host.repaint
+    monkeypatch.setattr(_DissolveOverlay, "repaint", lambda self, *a, **kw: (events.append("ov_repaint"), orig_ov(self, *a, **kw))[1])
+    monkeypatch.setattr(host, "repaint", lambda *a, **kw: (events.append("win_repaint"), orig_host(*a, **kw))[1])
+    try:
+        host.show()
+        _pe()
+        monkeypatch.setattr(theme_transition.QGuiApplication, "platformName", staticmethod(lambda: "windows"))
+        monkeypatch.setattr(theme_transition, "_animations_enabled", lambda: True)
+        dwm = lambda t: events.append(f"dwm:{t:.2f}")
+        done = lambda: events.append("done")
+        assert ctrl.run_transition(host, host, lambda: (apply_fn("dark"), events.append("apply"))[1], dwm_blend_fn=dwm, on_finished=done, veil_color="#111216")
+        assert events == ["ov_repaint", "dwm:0.20", "apply", "win_repaint", "dwm:0.48"]
+
+        events.clear()
+        pt = QPointF(24.0, 24.0)
+        for tgt in (host, ctrl._overlay):
+            QApplication.postEvent(tgt, QMouseEvent(QEvent.Type.MouseMove, pt, pt, Qt.MouseButton.NoButton, Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier))
+        time.sleep(0.025)
+        ctrl._on_tick(ctrl._generation)
+        assert len(events) == 2 and events[0] == "ov_repaint" and events[1].startswith("dwm:")
+
+        events.clear()
+        ctrl.finish()
+        assert events[0] in ("ov_repaint", "win_repaint") and events[1:] == ["dwm:1.00", "done"] and not ctrl.is_running
+
+        for plat, anim, exp in (("windows", False, ["apply", "win_repaint", "dwm:1.00", "done"]), ("offscreen", True, ["apply", "dwm:1.00", "done"])):
+            monkeypatch.setattr(theme_transition.QGuiApplication, "platformName", staticmethod(lambda p=plat: p))
+            monkeypatch.setattr(theme_transition, "_animations_enabled", lambda a=anim: a)
+            events.clear()
+            assert not ctrl.run_transition(host, host, lambda: (apply_fn("light"), events.append("apply"))[1], dwm_blend_fn=dwm, on_finished=done)
+            assert events == exp
+    finally:
+        ctrl.cancel()
+        host.close()
+        host.deleteLater()
+        _pe()
+
+
+def test_central_palette_synced_synchronously_before_first_repaint(qapp: QApplication, tmp_path: Path) -> None:
+    ctx = _make_ctx(tmp_path, theme="light")
+    win = MainWindow(ctx)
+    try:
+        win_col = lambda: win._central.palette().color(QPalette.ColorRole.Window).name().lower()
+        assert win_col() == "#fafafa"
+        win.resize(960, 620)
+        win.show()
+        _pe()
+        win._force_theme_animate = True
+        for exp in ("#111216", "#fafafa"):
+            win._toggle_theme()
+            assert win_col() == exp
+            win._theme_transition.finish()
+            _pe()
+    finally:
+        win.close()
+        win.shutdown()
         _pe()
