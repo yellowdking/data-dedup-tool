@@ -3,13 +3,21 @@
 [![CI & Windows Release](https://github.com/yellowdking/data-dedup-tool/actions/workflows/ci-release.yml/badge.svg)](https://github.com/yellowdking/data-dedup-tool/actions/workflows/ci-release.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-一款面向 Windows 桌面的高效数据查重与多表处理程序（**v2.3.0**）。采用极简高质感专业桌面界面设计，支持 **Word (`.docx`) / Excel (`.xlsx`, `.xlsm`) / CSV / TSV / TXT / 目录树 / 本地文件夹** 多格式批量导入与解析，内置多模式智能编码识别引擎、**可自由拖拽重排与右键自定义列的持久化表格系统**、**极速去重复制编码工作流**、**双列表覆盖率与缺漏对比**、**多表工作台**（跨表查重、表内查重、交集与独有分析、多模式合并）以及 SQLite 本地多库索引，并支持一键导出带样式的多工作表 Excel、高速 Word 文档、CSV 与 TXT 报表。
+一款面向 Windows 桌面的高效数据查重与多表处理程序（**v2.4.0**）。采用极简高质感专业桌面界面设计，支持 **Word (`.docx`) / Excel (`.xlsx`, `.xlsm`) / CSV / TSV / TXT / 目录树 / 本地文件夹** 多格式批量导入与解析，内置多模式智能编码识别引擎、**可自由拖拽重排与右键自定义列的持久化表格系统**、**极速去重复制编码工作流**、**双列表覆盖率与缺漏对比**、**多表工作台**（跨表查重、表内查重、交集与独有分析、多模式合并）以及 SQLite 本地多库索引，并支持一键导出带样式的多工作表 Excel、高速 Word 文档、CSV 与 TXT 报表。
 
-## v2.3.0 重点更新
+## v2.4.0 重点更新
+
+- **主题与风格快速平滑切换**：优化浅色 / 深色主题与外观风格切换时的轻量化过渡，减少大列表页面切换等待，并自动适配系统动画设置。
+- **高分屏与大表界面更流畅**：精简表格与控件界面绘制开销，在大量数据列表与高缩放屏幕下保持顺滑响应与清晰显示。
+
+<details>
+<summary>查看 v2.3.0 更新摘要</summary>
 
 - **主题与风格平滑过渡**：浅色 / 深色切换新增 130px 羽化径向过渡动画，`Linear` / `Fluent` 风格切换采用平滑交叉淡变，快速连续切换自动衔接。
 - **Windows 11 标题栏同步渐变**：原生 DWM 标题栏与边框颜色随主题过渡逐帧同步混合，高对比文字自动适配。
 - **局部样式作用域与配置防抖**：双列表对比视图采用局部样式同步与按需刷新，主题与外观配置写入支持 300ms 防抖合并并在退出时即时落盘。
+
+</details>
 
 <details>
 <summary>查看 v2.2.0 更新摘要</summary>
