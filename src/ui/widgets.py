@@ -11,19 +11,9 @@ from typing import Any, Callable, Optional, Sequence
 from PySide6.QtCore import QPoint, QSize, Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QAction, QColor, QDragEnterEvent, QDropEvent, QFontMetrics, QResizeEvent
 from PySide6.QtWidgets import (
-    QApplication,
-    QBoxLayout,
-    QDialog,
-    QFrame,
-    QGraphicsDropShadowEffect,
-    QHBoxLayout,
-    QLabel,
-    QMenu,
-    QPlainTextEdit,
-    QPushButton,
-    QSizePolicy,
-    QVBoxLayout,
-    QWidget,
+    QApplication, QBoxLayout, QDialog, QFrame, QGraphicsDropShadowEffect,
+    QHBoxLayout, QLabel, QMenu, QPlainTextEdit, QPushButton, QSizePolicy,
+    QVBoxLayout, QWidget,
 )
 
 from src.ui.delegates import apply_slim_scrollbars
@@ -87,12 +77,8 @@ class WorkerThread(QThread):
     cancelled = Signal()
 
     def __init__(
-        self,
-        fn: Callable[..., Any],
-        *args: Any,
-        parent: Optional[QWidget] = None,
-        auto_delete: bool = True,
-        **kwargs: Any,
+        self, fn: Callable[..., Any], *args: Any,
+        parent: Optional[QWidget] = None, auto_delete: bool = True, **kwargs: Any,
     ) -> None:
         super().__init__(parent)
         self._fn = fn
@@ -183,43 +169,24 @@ class PageHeaderBar(QFrame):
         layout.addLayout(self._actions_layout)
 
     @property
-    def title_label(self) -> QLabel:
-        return self._title_label
-
+    def title_label(self) -> QLabel: return self._title_label
     @property
-    def subtitle_label(self) -> QLabel:
-        return self._subtitle_label
-
+    def subtitle_label(self) -> QLabel: return self._subtitle_label
     @property
-    def meta_layout(self) -> QHBoxLayout:
-        return self._meta_layout
-
+    def meta_layout(self) -> QHBoxLayout: return self._meta_layout
     @property
-    def actions_layout(self) -> QHBoxLayout:
-        return self._actions_layout
-
-    def set_title(self, title: str) -> None:
-        self._title_label.setText(title)
-
+    def actions_layout(self) -> QHBoxLayout: return self._actions_layout
+    def set_title(self, title: str) -> None: self._title_label.setText(title)
     def set_subtitle(self, subtitle: str) -> None:
         self._subtitle_label.setText(subtitle)
         self._subtitle_label.setVisible(bool(subtitle))
-
     def set_metrics(self, items: Sequence[str] | str) -> None:
         text = items.strip() if isinstance(items, str) else "  ·  ".join(str(x).strip() for x in items if str(x).strip())
         self.set_subtitle(text)
-
-    def add_meta_widget(self, widget: QWidget) -> None:
-        self._meta_layout.addWidget(widget, 0, Qt.AlignmentFlag.AlignVCenter)
-
-    def add_left_widget(self, widget: QWidget) -> None:
-        self.add_meta_widget(widget)
-
-    def add_action_widget(self, widget: QWidget) -> None:
-        self._actions_layout.addWidget(widget, 0, Qt.AlignmentFlag.AlignVCenter)
-
-    def add_action(self, widget: QWidget) -> None:
-        self.add_action_widget(widget)
+    def add_meta_widget(self, widget: QWidget) -> None: self._meta_layout.addWidget(widget, 0, Qt.AlignmentFlag.AlignVCenter)
+    def add_left_widget(self, widget: QWidget) -> None: self.add_meta_widget(widget)
+    def add_action_widget(self, widget: QWidget) -> None: self._actions_layout.addWidget(widget, 0, Qt.AlignmentFlag.AlignVCenter)
+    def add_action(self, widget: QWidget) -> None: self.add_action_widget(widget)
 
 
 class WorkspaceSwitcher(QPushButton):
@@ -248,12 +215,10 @@ class WorkspaceSwitcher(QPushButton):
         layout = QHBoxLayout(self)
         layout.setContentsMargins(9, 6, 8, 6)
         layout.setSpacing(8)
-
         self._icon_label = QLabel()
         self._icon_label.setFixedSize(18, 18)
         self._icon_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         layout.addWidget(self._icon_label, 0, Qt.AlignmentFlag.AlignVCenter)
-
         text_col = QVBoxLayout()
         text_col.setContentsMargins(0, 0, 0, 0)
         text_col.setSpacing(1)
@@ -266,29 +231,21 @@ class WorkspaceSwitcher(QPushButton):
         self._sub_label.setMinimumWidth(0)
         text_col.addWidget(self._sub_label)
         layout.addLayout(text_col, 1)
-
         self._chevron_label = QLabel()
         self._chevron_label.setFixedSize(16, 16)
         self._chevron_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         layout.addWidget(self._chevron_label, 0, Qt.AlignmentFlag.AlignVCenter)
-
         for child in (self._icon_label, self._title_label, self._sub_label, self._chevron_label):
             child.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
-
         self._refresh_icons()
         self.clicked.connect(self._open_menu)
 
     @property
-    def current_path(self) -> str:
-        return self._current_path
-
+    def current_path(self) -> str: return self._current_path
     @property
-    def recent_paths(self) -> list[str]:
-        return list(self._recent_paths)
-
+    def recent_paths(self) -> list[str]: return list(self._recent_paths)
     @property
-    def display_name(self) -> str:
-        return self._display_name
+    def display_name(self) -> str: return self._display_name
 
     @staticmethod
     def _clean_stem(path_str: str) -> str:
@@ -359,13 +316,9 @@ class WorkspaceSwitcher(QPushButton):
         self._update_tooltip()
 
     def set_workspace(
-        self,
-        current_path: str | Path,
-        record_count: int = 0,
-        recent_paths: Optional[Sequence[str]] = None,
-        *,
-        current_display_name: Optional[str] = None,
-        display_names: Optional[dict[str, str]] = None,
+        self, current_path: str | Path, record_count: int = 0,
+        recent_paths: Optional[Sequence[str]] = None, *,
+        current_display_name: Optional[str] = None, display_names: Optional[dict[str, str]] = None,
     ) -> None:
         raw_cur = str(current_path).strip() if current_path else ""
         cur_str = ":memory:" if raw_cur == ":memory:" else (str(Path(raw_cur).resolve()) if raw_cur else "")
@@ -472,14 +425,8 @@ class EmptyStateWidget(QWidget):
     """Centered empty-state placeholder with circular vector icon well, title, subtitle, and actions."""
 
     def __init__(
-        self,
-        icon_name: str = "database",
-        title: str = "暂无数据",
-        subtitle: str = "",
-        *,
-        icon_tone: str = "default",
-        theme: str = "light",
-        parent: Optional[QWidget] = None,
+        self, icon_name: str = "database", title: str = "暂无数据", subtitle: str = "",
+        *, icon_tone: str = "default", theme: str = "light", parent: Optional[QWidget] = None,
     ) -> None:
         super().__init__(parent)
         self._icon_name = icon_name
@@ -491,39 +438,36 @@ class EmptyStateWidget(QWidget):
         outer = QVBoxLayout(self)
         outer.setContentsMargins(32, 32, 32, 32)
         outer.addStretch(1)
-
         inner = QVBoxLayout()
         inner.setContentsMargins(0, 0, 0, 0)
         inner.setSpacing(8)
         inner.setAlignment(Qt.AlignmentFlag.AlignCenter)
-
         self._icon_well, self._icon_label = _make_icon_well(48)
         inner.addWidget(self._icon_well, 0, Qt.AlignmentFlag.AlignHCenter)
         inner.addSpacing(4)
-
-        self._title_label = QLabel(title)
-        self._title_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._title_label.setProperty("role", "page-title")
-        self._title_label.setWordWrap(True)
-        self._title_label.setMaximumWidth(420)
-        inner.addWidget(self._title_label, 0, Qt.AlignmentFlag.AlignHCenter)
-
-        self._subtitle_label = QLabel(subtitle)
-        self._subtitle_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._subtitle_label.setProperty("role", "subtitle")
-        self._subtitle_label.setWordWrap(True)
-        self._subtitle_label.setMaximumWidth(420)
-        self._subtitle_label.setVisible(bool(subtitle))
-        inner.addWidget(self._subtitle_label, 0, Qt.AlignmentFlag.AlignHCenter)
-
-        self._button_container = QWidget()
-        self._button_row = QHBoxLayout(self._button_container)
-        self._button_row.setContentsMargins(0, 8, 0, 0)
-        self._button_row.setSpacing(10)
-        self._button_row.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._button_container.setVisible(False)
-        inner.addWidget(self._button_container, 0, Qt.AlignmentFlag.AlignHCenter)
-
+        t_lbl = QLabel(title)
+        t_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        t_lbl.setProperty("role", "page-title")
+        t_lbl.setWordWrap(True)
+        t_lbl.setMaximumWidth(420)
+        self._title_label = t_lbl
+        inner.addWidget(t_lbl, 0, Qt.AlignmentFlag.AlignHCenter)
+        s_lbl = QLabel(subtitle)
+        s_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        s_lbl.setProperty("role", "subtitle")
+        s_lbl.setWordWrap(True)
+        s_lbl.setMaximumWidth(420)
+        s_lbl.setVisible(bool(subtitle))
+        self._subtitle_label = s_lbl
+        inner.addWidget(s_lbl, 0, Qt.AlignmentFlag.AlignHCenter)
+        bc = QWidget()
+        br = QHBoxLayout(bc)
+        br.setContentsMargins(0, 8, 0, 0)
+        br.setSpacing(10)
+        br.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        bc.setVisible(False)
+        self._button_container, self._button_row = bc, br
+        inner.addWidget(bc, 0, Qt.AlignmentFlag.AlignHCenter)
         outer.addLayout(inner)
         outer.addStretch(1)
         self._refresh_icon()
@@ -535,11 +479,8 @@ class EmptyStateWidget(QWidget):
         self._icon_label.setPixmap(render_icon_pixmap(self._icon_name, 22, color, stroke_width=1.65))
 
     def set_content(
-        self,
-        title: Optional[str] = None,
-        subtitle: Optional[str] = None,
-        icon_name: Optional[str] = None,
-        icon_tone: Optional[str] = None,
+        self, title: Optional[str] = None, subtitle: Optional[str] = None,
+        icon_name: Optional[str] = None, icon_tone: Optional[str] = None,
     ) -> None:
         if title is not None:
             self._title_label.setText(title)
@@ -553,12 +494,8 @@ class EmptyStateWidget(QWidget):
         self._refresh_icon()
 
     def add_action(
-        self,
-        text_or_button: str | QPushButton,
-        callback: Optional[Callable[[], Any]] = None,
-        *,
-        variant: str = "primary",
-        icon_name: Optional[str] = None,
+        self, text_or_button: str | QPushButton, callback: Optional[Callable[[], Any]] = None,
+        *, variant: str = "primary", icon_name: Optional[str] = None,
     ) -> QPushButton:
         if isinstance(text_or_button, QPushButton):
             btn = text_or_button
@@ -603,21 +540,15 @@ class EmptyStateWidget(QWidget):
 
 
 class DropZoneWidget(QFrame):
-    """Zero-emoji vector drag-and-drop canvas collapsing cleanly to a 48px horizontal bar."""
+    """Vector drag-and-drop canvas collapsing cleanly to a 48px horizontal bar."""
 
     paths_dropped = Signal(list)
 
     def __init__(
-        self,
-        title: str = "拖入 TXT / Word / Excel / CSV 文件或文件夹到此处",
-        subtitle: str = "支持多文件同时拖入，自动识别编码与目录结构",
-        allow_dirs: bool = True,
-        allowed_exts: Optional[set[str]] = None,
-        *,
-        icon_name: str = "upload",
-        theme: str = "light",
-        compact: bool = False,
-        parent: Optional[QWidget] = None,
+        self, title: str = "拖入 TXT / Word / Excel / CSV 文件或文件夹到此处",
+        subtitle: str = "支持多文件同时拖入，自动识别编码与目录结构", allow_dirs: bool = True,
+        allowed_exts: Optional[set[str]] = None, *, icon_name: str = "upload",
+        theme: str = "light", compact: bool = False, parent: Optional[QWidget] = None,
     ) -> None:
         super().__init__(parent)
         self.setObjectName("DropZone")
@@ -632,32 +563,31 @@ class DropZoneWidget(QFrame):
         self._expanded_subtitle = subtitle
         self._compact_text = ""
 
-        self._root_layout = QBoxLayout(QBoxLayout.Direction.TopToBottom, self)
-        self._root_layout.setContentsMargins(24, 22, 24, 20)
-        self._root_layout.setSpacing(8)
-
+        rl = QBoxLayout(QBoxLayout.Direction.TopToBottom, self)
+        rl.setContentsMargins(24, 22, 24, 20)
+        rl.setSpacing(8)
+        self._root_layout = rl
         self._icon_well, self._icon_label = _make_icon_well(48)
-        self._root_layout.addWidget(self._icon_well, 0, Qt.AlignmentFlag.AlignHCenter)
-
-        self._title_label = QLabel(title)
-        self._title_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._title_label.setProperty("role", "section")
-        self._title_label.setMinimumWidth(0)
-        self._root_layout.addWidget(self._title_label)
-
-        self._sub_label = QLabel(subtitle)
-        self._sub_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._sub_label.setProperty("role", "subtitle")
-        self._sub_label.setWordWrap(True)
-        self._sub_label.setVisible(bool(subtitle))
-        self._root_layout.addWidget(self._sub_label)
-
-        self._button_row = QHBoxLayout()
-        self._button_row.setContentsMargins(0, 4, 0, 0)
-        self._button_row.setSpacing(8)
-        self._button_row.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._root_layout.addLayout(self._button_row)
-
+        rl.addWidget(self._icon_well, 0, Qt.AlignmentFlag.AlignHCenter)
+        tl = QLabel(title)
+        tl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        tl.setProperty("role", "section")
+        tl.setMinimumWidth(0)
+        self._title_label = tl
+        rl.addWidget(tl)
+        sl = QLabel(subtitle)
+        sl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        sl.setProperty("role", "subtitle")
+        sl.setWordWrap(True)
+        sl.setVisible(bool(subtitle))
+        self._sub_label = sl
+        rl.addWidget(sl)
+        br = QHBoxLayout()
+        br.setContentsMargins(0, 4, 0, 0)
+        br.setSpacing(8)
+        br.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._button_row = br
+        rl.addLayout(br)
         self._refresh_icon()
         if compact:
             self.set_compact(True)
@@ -665,11 +595,10 @@ class DropZoneWidget(QFrame):
     def _refresh_icon(self) -> None:
         p = get_palette(self._theme)
         color = p["accent"] if self._drag_active else p["icon_default"]
-        bg = p["accent_soft"] if self._drag_active else p["bg_surface_alt"]
-        bd = p["accent_border"] if self._drag_active else p["border_default"]
-        side, glyph, rad = (30, 15, 15) if self._compact else (48, 22, 24)
+        side, glyph = (30, 15) if self._compact else (48, 22)
         self._icon_well.setFixedSize(side, side)
-        self._icon_well.setStyleSheet(f"background-color: {bg}; border: 1px solid {bd}; border-radius: {rad}px;")
+        self._icon_well.setProperty("dragActive", bool(self._drag_active))
+        self._icon_well.update()
         self._icon_label.setPixmap(render_icon_pixmap(self._icon_name, glyph, color, stroke_width=1.65))
 
     def apply_theme(self, theme: str) -> None:
@@ -700,38 +629,39 @@ class DropZoneWidget(QFrame):
         flag = bool(compact)
         self._compact = flag
         self.setProperty("compact", flag)
-
+        rl = self._root_layout
+        br = self._button_row
+        tl = self._title_label
         if flag:
-            self._root_layout.setDirection(QBoxLayout.Direction.LeftToRight)
-            self._root_layout.setContentsMargins(12, 6, 12, 6)
-            self._root_layout.setSpacing(10)
-            self._root_layout.setAlignment(self._icon_well, Qt.AlignmentFlag.AlignVCenter)
-            self._root_layout.setStretchFactor(self._title_label, 1)
-            self._title_label.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
-            self._title_label.setText(self._compact_text or self._expanded_title)
+            rl.setDirection(QBoxLayout.Direction.LeftToRight)
+            rl.setContentsMargins(12, 6, 12, 6)
+            rl.setSpacing(10)
+            rl.setAlignment(self._icon_well, Qt.AlignmentFlag.AlignVCenter)
+            rl.setStretchFactor(tl, 1)
+            tl.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+            tl.setText(self._compact_text or self._expanded_title)
             self._sub_label.setVisible(False)
-            self._button_row.setContentsMargins(0, 0, 0, 0)
-            self._button_row.setSpacing(6)
-            self._button_row.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            br.setContentsMargins(0, 0, 0, 0)
+            br.setSpacing(6)
+            br.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
             self.setMinimumHeight(48)
             self.setMaximumHeight(52)
             self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         else:
-            self._root_layout.setDirection(QBoxLayout.Direction.TopToBottom)
-            self._root_layout.setContentsMargins(24, 22, 24, 20)
-            self._root_layout.setSpacing(8)
-            self._root_layout.setAlignment(self._icon_well, Qt.AlignmentFlag.AlignHCenter)
-            self._root_layout.setStretchFactor(self._title_label, 0)
-            self._title_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            self._title_label.setText(self._expanded_title)
+            rl.setDirection(QBoxLayout.Direction.TopToBottom)
+            rl.setContentsMargins(24, 22, 24, 20)
+            rl.setSpacing(8)
+            rl.setAlignment(self._icon_well, Qt.AlignmentFlag.AlignHCenter)
+            rl.setStretchFactor(tl, 0)
+            tl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            tl.setText(self._expanded_title)
             self._sub_label.setVisible(bool(self._expanded_subtitle))
-            self._button_row.setContentsMargins(0, 4, 0, 0)
-            self._button_row.setSpacing(8)
-            self._button_row.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            br.setContentsMargins(0, 4, 0, 0)
+            br.setSpacing(8)
+            br.setAlignment(Qt.AlignmentFlag.AlignCenter)
             self.setMinimumHeight(0)
             self.setMaximumHeight(16777215)
             self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
-
         self._refresh_icon()
         _repolish(self)
 
@@ -816,18 +746,15 @@ class ToastNotification(QFrame):
         self._icon_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._icon_label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         layout.addWidget(self._icon_label, 0, Qt.AlignmentFlag.AlignVCenter)
-
         self._label = QLabel("")
         self._label.setWordWrap(True)
         self._label.setMaximumWidth(400)
         self._label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         layout.addWidget(self._label, 1)
-
         self._shadow = QGraphicsDropShadowEffect(self)
         self._shadow.setBlurRadius(18)
         self._shadow.setOffset(0, 4)
         self.setGraphicsEffect(self._shadow)
-
         self._timer = QTimer(self)
         self._timer.setSingleShot(True)
         self._timer.timeout.connect(self.hide)
@@ -842,29 +769,23 @@ class ToastNotification(QFrame):
         lvl = level if level in styles else "info"
         bg, border, fg, icon_col = styles[lvl]
         self.setStyleSheet(
-            f"QFrame#ToastBanner {{ background-color: {bg}; border: 1px solid {border}; border-radius: 8px; }}"
-            f"QFrame#ToastBanner QLabel {{ color: {fg}; font-weight: 500; font-size: 13px; background: transparent; border: none; }}"
+            f"QFrame#ToastBanner{{background-color:{bg};border:1px solid {border};border-radius:8px;}}"
+            f"QFrame#ToastBanner QLabel{{color:{fg};font-weight:500;font-size:13px;background:transparent;border:none;}}"
         )
         self._icon_label.setPixmap(render_icon_pixmap(self._LEVEL_ICONS.get(lvl, "info"), 16, icon_col, stroke_width=1.7))
         self._shadow.setColor(QColor(0, 0, 0, 110 if self._theme == "dark" else 28))
 
     def show_message(
-        self,
-        message: str,
-        level: str = "info",
-        duration_ms: int = 3200,
-        theme: Optional[str] = None,
+        self, message: str, level: str = "info", duration_ms: int = 3200, theme: Optional[str] = None,
     ) -> None:
         if theme is not None:
             self._theme = "dark" if theme == "dark" else "light"
         self._last_level = level
         self._apply_level_style(level)
-
         self._label.setText(message)
         parent = self.parentWidget()
         max_w = min(420, max(200, parent.width() - 260)) if parent is not None and parent.width() > 300 else 420
-        text_w = self._label.fontMetrics().horizontalAdvance(message) + 6
-        target_w = min(max_w, max(120, text_w))
+        target_w = min(max_w, max(120, self._label.fontMetrics().horizontalAdvance(message) + 6))
         self._label.setMinimumWidth(target_w)
         self._label.setMaximumWidth(max_w)
         self.setMaximumWidth(max_w + 56)
@@ -876,40 +797,29 @@ class ToastNotification(QFrame):
         self._timer.start(duration_ms)
 
     def _reposition(self) -> None:
-        parent = self.parentWidget()
-        if parent is None:
-            return
-        self.move(max(16, parent.width() - self.width() - 20), max(16, parent.height() - self.height() - 20))
+        if (parent := self.parentWidget()) is not None:
+            self.move(max(16, parent.width() - self.width() - 20), max(16, parent.height() - self.height() - 20))
 
 
 class ScrollableDetailDialog(QDialog):
-    """Clean Linear/Obsidian scrollable modal dialog for summaries, confirmations, or error details."""
+    """Modal dialog for summaries, confirmations, or error details."""
 
     def __init__(
-        self,
-        title: str,
-        summary: str,
-        detail_text: str = "",
-        confirm_mode: bool = False,
-        confirm_label: str = "确认执行",
-        danger: bool = False,
-        parent: Optional[QWidget] = None,
+        self, title: str, summary: str, detail_text: str = "", confirm_mode: bool = False,
+        confirm_label: str = "确认执行", danger: bool = False, parent: Optional[QWidget] = None,
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle(title)
         self.resize(600, 400 if detail_text else 196)
-        self._detail_text = detail_text
-        self._summary_text = summary
+        self._detail_text, self._summary_text = detail_text, summary
         self._theme = _detect_active_theme(parent)
         self.copy_button: Optional[QPushButton] = None
         self.cancel_button: Optional[QPushButton] = None
         self.ok_button: QPushButton
-
         p = get_palette(self._theme)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(20, 18, 20, 18)
         layout.setSpacing(12)
-
         header_row = QHBoxLayout()
         header_row.setContentsMargins(0, 0, 0, 0)
         header_row.setSpacing(10)
@@ -918,13 +828,11 @@ class ScrollableDetailDialog(QDialog):
         icon_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
         icon_lbl.setPixmap(render_icon_pixmap("alert-triangle" if danger else "info", 18, p["danger"] if danger else p["accent"], stroke_width=1.7))
         header_row.addWidget(icon_lbl, 0, Qt.AlignmentFlag.AlignTop)
-
         summary_label = QLabel(summary)
         summary_label.setWordWrap(True)
         summary_label.setProperty("role", "section")
         header_row.addWidget(summary_label, 1)
         layout.addLayout(header_row)
-
         if detail_text:
             text_box = QPlainTextEdit()
             text_box.setReadOnly(True)
@@ -932,7 +840,6 @@ class ScrollableDetailDialog(QDialog):
             text_box.setPlainText(detail_text)
             apply_slim_scrollbars(text_box, theme=self._theme)
             layout.addWidget(text_box, 1)
-
         btn_row = QHBoxLayout()
         btn_row.setSpacing(8)
         if detail_text:
@@ -944,9 +851,7 @@ class ScrollableDetailDialog(QDialog):
             copy_btn.clicked.connect(self._copy_detail)
             btn_row.addWidget(copy_btn)
             self.copy_button = copy_btn
-
         btn_row.addStretch()
-
         if confirm_mode:
             cancel_btn = QPushButton("取消")
             cancel_btn.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -957,8 +862,7 @@ class ScrollableDetailDialog(QDialog):
             ok_btn.clicked.connect(self.accept)
             btn_row.addWidget(cancel_btn)
             btn_row.addWidget(ok_btn)
-            self.cancel_button = cancel_btn
-            self.ok_button = ok_btn
+            self.cancel_button, self.ok_button = cancel_btn, ok_btn
             if danger:
                 ok_btn.setDefault(False)
                 ok_btn.setAutoDefault(False)
@@ -975,7 +879,6 @@ class ScrollableDetailDialog(QDialog):
             ok_btn.setDefault(True)
             btn_row.addWidget(ok_btn)
             self.ok_button = ok_btn
-
         layout.addLayout(btn_row)
 
     def _copy_detail(self) -> None:
