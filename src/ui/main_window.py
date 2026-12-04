@@ -40,18 +40,16 @@ from PySide6.QtWidgets import (
 from src.core.config import APP_NAME, get_app_base_dir, get_resource_path, is_frozen
 from src.core.scanner import SUPPORTED_DOCUMENT_EXTENSIONS
 from src.ui.app_context import AppContext
-from src.ui.delegates import sync_widget_craft_theme
+from src.ui.delegates import apply_table_density, sync_widget_craft_theme
 from src.ui.icons import get_brand_pixmap, get_icon, prewarm_common_icons
 from src.ui.proxy_style import (
-    apply_scoped_view_stylesheet,
     build_qpalette,
+    get_theme_popup_styler,
+    install_app_style,
     sync_app_palette_and_popups,
     sync_app_style_theme,
 )
 from src.ui.theme import (
-    build_sidebar_stylesheet,
-    build_statusbar_stylesheet,
-    build_view_stylesheet,
     get_palette,
     get_ui_font,
     set_active_appearance,
@@ -61,11 +59,11 @@ from src.ui.view_library import LibraryView
 from src.ui.widgets import ScrollableDetailDialog, ToastNotification, WorkspaceSwitcher
 from src.ui.win32_style import (
     apply_win32_window_theme,
-    blend_win32_window_theme,
+    get_win32_window_styler,
     sync_win32_theme,
 )
 
-_FALLBACK_VERSION = "2.4.1"
+_FALLBACK_VERSION = "2.5.0"
 _DB_FILE_EXTENSIONS = {".db", ".sqlite", ".sqlite3"}
 
 
@@ -139,6 +137,7 @@ class MainWindow(QMainWindow):
         self._geometry_saved = False
         self._dirty_views: set[int] = set()
         self._theme_dirty_views: set[int] = set()
+        self._view_flushed_density: dict[int, str] = {}
         self._applied_appearance_key: Optional[tuple[str, str, str]] = None
         self._theme_transition = ThemeTransitionController(self)
         self._shortcuts: list[QShortcut] = []
@@ -158,6 +157,9 @@ class MainWindow(QMainWindow):
             self.setWindowIcon(QIcon(str(icon_path)))
 
         self._sync_appearance_state()
+        app = QApplication.instance()
+        if isinstance(app, QApplication):
+            install_app_style(app, theme=self.ctx.config.theme)
         self._setup_ui()
         self._setup_shortcuts()
         self._restore_geometry()
@@ -408,14 +410,15 @@ class MainWindow(QMainWindow):
         key = self._applied_appearance_key
         if key is None:
             norm = "dark" if self.ctx.config.theme == "dark" else "light"
-            preset, density = self._sync_appearance_state()
-            key = (norm, preset, density)
+            _preset, density = self._sync_appearance_state()
         else:
-            norm, preset, density = key
-        view_key = self._VIEW_QSS_KEYS[index] if 0 <= index < len(self._VIEW_QSS_KEYS) else "all"
-        view_qss = build_view_stylesheet(norm, view_key, preset=preset, density=density)
-        apply_scoped_view_stylesheet(view, view_qss, key)
+            norm, _preset, density = key
+        if view.styleSheet():
+            view.setStyleSheet("")
         sync_widget_craft_theme(view, norm)
+        if self._view_flushed_density.get(index) != density:
+            apply_table_density(view, density)
+            self._view_flushed_density[index] = density
         apply_fn = getattr(view, "apply_theme", None)
         if callable(apply_fn):
             apply_fn(norm)
@@ -733,15 +736,25 @@ class MainWindow(QMainWindow):
                 exclude_widget=self if exclude_self_dwm else None,
             )
 
-            self._central.setPalette(build_qpalette(norm, preset=preset))
-            self._sidebar.setStyleSheet(
-                build_sidebar_stylesheet(norm, preset=preset, density=density)
-            )
+            qpal = build_qpalette(norm, preset=preset)
+            # Palette propagation sends PaletteChange to every descendant; app-wide Python event
+            # filters (popup / DWM stylers) only care about Show / Polish, so skip them here.
+            paused = [f for f in (get_win32_window_styler(app), get_theme_popup_styler(app)) if f is not None]
+            for flt in paused:
+                app.removeEventFilter(flt)
+            try:
+                self._central.setPalette(qpal)
+                self._sidebar.setPalette(qpal)
+            finally:
+                for flt in paused:
+                    app.installEventFilter(flt)
+            if self._sidebar.styleSheet():
+                self._sidebar.setStyleSheet("")
             sb = self.statusBar()
-            if sb is not None and sb.isVisible():
-                sb.setStyleSheet(
-                    build_statusbar_stylesheet(norm, preset=preset, density=density)
-                )
+            if sb is not None:
+                sb.setPalette(qpal)
+                if sb.styleSheet():
+                    sb.setStyleSheet("")
 
             self._brand_icon_label.setPixmap(get_brand_pixmap(size=26, theme=norm))
             self.workspace_switcher.apply_theme(norm)
@@ -790,21 +803,10 @@ class MainWindow(QMainWindow):
             self._apply_theme_impl(norm, preset, density, key, exclude_self_dwm=False)
             return
 
-        prev_theme, prev_preset, _prev_density = prev_key
         p = get_palette(norm, preset=preset)
 
         def _apply_sync() -> None:
             self._apply_theme_impl(norm, preset, density, key, exclude_self_dwm=True)
-
-        def _blend_dwm(t: float) -> None:
-            blend_win32_window_theme(
-                self,
-                prev_theme,
-                norm,
-                t,
-                from_preset=prev_preset,
-                to_preset=preset,
-            )
 
         def _finish_dwm() -> None:
             apply_win32_window_theme(self, norm, palette=p)
@@ -813,10 +815,7 @@ class MainWindow(QMainWindow):
             self,
             self._central,
             _apply_sync,
-            dwm_blend_fn=_blend_dwm,
             on_finished=_finish_dwm,
-            force_animate=bool(getattr(self, "_force_theme_animate", False)),
-            veil_color=p["bg_window"],
         )
 
     def _show_toast(self, message: str, level: str) -> None:
