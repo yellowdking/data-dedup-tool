@@ -9,7 +9,7 @@ import tomllib
 from pathlib import Path
 from typing import Optional
 
-from PySide6.QtCore import QByteArray, QPoint, QRect, QSize, Qt, QTimer, QUrl
+from PySide6.QtCore import QByteArray, QRect, QSize, Qt, QTimer, QUrl
 from PySide6.QtGui import (
     QCloseEvent,
     QDesktopServices,
@@ -40,14 +40,20 @@ from PySide6.QtWidgets import (
 from src.core.config import APP_NAME, get_app_base_dir, get_resource_path, is_frozen
 from src.core.scanner import SUPPORTED_DOCUMENT_EXTENSIONS
 from src.ui.app_context import AppContext
-from src.ui.delegates import apply_table_density, sync_widget_craft_theme
+from src.ui.delegates import sync_widget_craft_theme
 from src.ui.icons import get_brand_pixmap, get_icon, prewarm_common_icons
 from src.ui.proxy_style import (
     apply_scoped_view_stylesheet,
     sync_app_palette_and_popups,
     sync_app_style_theme,
 )
-from src.ui.theme import build_stylesheet, get_palette, set_active_appearance
+from src.ui.theme import (
+    build_sidebar_stylesheet,
+    build_statusbar_stylesheet,
+    build_view_stylesheet,
+    get_palette,
+    set_active_appearance,
+)
 from src.ui.theme_transition import ThemeTransitionController
 from src.ui.view_library import LibraryView
 from src.ui.widgets import ScrollableDetailDialog, ToastNotification, WorkspaceSwitcher
@@ -57,7 +63,7 @@ from src.ui.win32_style import (
     sync_win32_theme,
 )
 
-_FALLBACK_VERSION = "2.3.0"
+_FALLBACK_VERSION = "2.4.0"
 _DB_FILE_EXTENSIONS = {".db", ".sqlite", ".sqlite3"}
 
 
@@ -112,6 +118,8 @@ class MainWindow(QMainWindow):
         "规则与设置",
     ]
 
+    _VIEW_QSS_KEYS = ("library", "import", "tables", "compare", "duplicates", "settings")
+
     # Stack index -> (label, icon_name, tooltip)
     _NAV_META: dict[int, tuple[str, str, str]] = {
         0: ("数据总库", "database", "数据总库 · Ctrl+1"),
@@ -130,7 +138,6 @@ class MainWindow(QMainWindow):
         self._dirty_views: set[int] = set()
         self._theme_dirty_views: set[int] = set()
         self._applied_appearance_key: Optional[tuple[str, str, str]] = None
-        self._pending_theme_anchor: Optional[QPoint] = None
         self._theme_transition = ThemeTransitionController(self)
         self._shortcuts: list[QShortcut] = []
         self._nav_buttons: list[QPushButton] = []
@@ -400,10 +407,10 @@ class MainWindow(QMainWindow):
             key = (norm, preset, density)
         else:
             norm, preset, density = key
-        qss = build_stylesheet(norm, preset=preset, density=density)
-        apply_scoped_view_stylesheet(view, qss, key)
+        view_key = self._VIEW_QSS_KEYS[index] if 0 <= index < len(self._VIEW_QSS_KEYS) else "all"
+        view_qss = build_view_stylesheet(norm, view_key, preset=preset, density=density)
+        apply_scoped_view_stylesheet(view, view_qss, key)
         sync_widget_craft_theme(view, norm)
-        apply_table_density(view, density)
         apply_fn = getattr(view, "apply_theme", None)
         if callable(apply_fn):
             apply_fn(norm)
@@ -682,14 +689,7 @@ class MainWindow(QMainWindow):
 
     def _toggle_theme(self) -> None:
         next_theme = "light" if self.ctx.config.theme == "dark" else "dark"
-        if hasattr(self, "_theme_btn") and hasattr(self, "_central"):
-            self._pending_theme_anchor = self._theme_btn.mapTo(
-                self._central, self._theme_btn.rect().center()
-            )
-        try:
-            self.ctx.set_theme(next_theme, defer_save=True)
-        finally:
-            self._pending_theme_anchor = None
+        self.ctx.set_theme(next_theme, defer_save=True)
 
     def _sync_appearance_state(self) -> tuple[str, str]:
         preset = getattr(self.ctx.config, "ui_preset", "linear")
@@ -711,7 +711,6 @@ class MainWindow(QMainWindow):
     ) -> None:
         self._applied_appearance_key = key
         p = get_palette(norm, preset=preset)
-        qss = build_stylesheet(norm, preset=preset, density=density)
         current_idx = self._stack.currentIndex()
 
         was_enabled = self.updatesEnabled()
@@ -729,8 +728,14 @@ class MainWindow(QMainWindow):
                 exclude_widget=self if exclude_self_dwm else None,
             )
 
-            self._sidebar.setStyleSheet(qss)
-            sync_widget_craft_theme(self._sidebar, norm)
+            self._sidebar.setStyleSheet(
+                build_sidebar_stylesheet(norm, preset=preset, density=density)
+            )
+            sb = self.statusBar()
+            if sb is not None:
+                sb.setStyleSheet(
+                    build_statusbar_stylesheet(norm, preset=preset, density=density)
+                )
 
             self._brand_icon_label.setPixmap(get_brand_pixmap(size=26, theme=norm))
             self.workspace_switcher.apply_theme(norm)
@@ -753,7 +758,7 @@ class MainWindow(QMainWindow):
                 self._theme_btn.setIcon(get_icon("moon", 15, theme=norm))
                 self._theme_btn.setToolTip("切换深色模式")
 
-            if hasattr(self, "_toast"):
+            if hasattr(self, "_toast") and self._toast.isVisible():
                 self._toast.apply_theme(norm)
 
             for idx, view in enumerate(self._views):
@@ -774,9 +779,6 @@ class MainWindow(QMainWindow):
         prev_key = self._applied_appearance_key
         if not force and prev_key == key:
             return
-
-        anchor = self._pending_theme_anchor
-        self._pending_theme_anchor = None
 
         if prev_key is None or prev_key == key:
             self._apply_theme_impl(norm, preset, density, key, exclude_self_dwm=False)
@@ -805,7 +807,6 @@ class MainWindow(QMainWindow):
             self,
             self._central,
             _apply_sync,
-            anchor=anchor,
             dwm_blend_fn=_blend_dwm,
             on_finished=_finish_dwm,
             force_animate=bool(getattr(self, "_force_theme_animate", False)),
