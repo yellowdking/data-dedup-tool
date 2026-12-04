@@ -1,15 +1,4 @@
-"""Global deterministic Fusion proxy style eliminating all QSS indicator defects.
-
-Replaces broken/native OS indicators with razor-sharp antialiased vector craft:
-- Solid-fill white-checkmark ``PE_IndicatorCheckBox`` &
-  ``PE_IndicatorItemViewItemCheck`` (fixes hollow checkboxes & dark-mode item
-  check visibility)
-- True circular ``PE_IndicatorRadioButton`` with crisp inner dot
-- 1.5px vector chevrons for ``PE_IndicatorArrowDown/Up/Left/Right``,
-  ``PE_IndicatorSpinUp/Down``, ``PE_IndicatorHeaderArrow``,
-  ``PE_IndicatorBranch``, and ``PE_IndicatorMenuCheckMark``
-- Suppresses dotted ``PE_FrameFocusRect`` and Fusion disabled-text etching
-"""
+"""Global deterministic Fusion proxy style eliminating all QSS indicator defects."""
 
 from __future__ import annotations
 
@@ -24,18 +13,24 @@ from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
     QDialog,
+    QFrame,
+    QGroupBox,
     QMenu,
     QProxyStyle,
+    QSplitterHandle,
     QStackedWidget,
     QStyle,
     QStyleFactory,
     QStyleOption,
+    QStyleOptionComboBox,
     QStyleOptionHeader,
     QStyleOptionSpinBox,
+    QTabWidget,
     QToolTip,
     QWidget,
 )
 
+import src.ui.theme as _theme_mod
 from src.ui.icons import paint_icon
 from src.ui.theme import (
     build_stylesheet,
@@ -43,6 +38,12 @@ from src.ui.theme import (
     get_active_preset,
     get_palette,
 )
+
+try:
+    from src.ui.theme import build_popup_stylesheet, build_tabbar_stylesheet
+except ImportError:
+    build_popup_stylesheet = None  # type: ignore[assignment]
+    build_tabbar_stylesheet = None  # type: ignore[assignment]
 
 _STYLE_ATTR = "_app_proxy_style"
 _POPUP_STYLER_ATTR = "_theme_popup_styler"
@@ -52,6 +53,40 @@ _SCOPED_QSS_KEY_PROP = "_scoped_qss_key"
 _SCOPED_STACK_HOOKED_ATTR = "_scoped_stack_hooked"
 _SCOPED_PENDING_QSS_ATTR = "_scoped_pending_qss"
 _SCOPED_PENDING_KEY_ATTR = "_scoped_pending_key"
+_SCOPED_SHOW_HOOKED_ATTR = "_scoped_show_hooked"
+_SHOW_FILTER_ATTR = "_scoped_show_filter"
+
+
+def _resolve_combobox_outer_bg(widget: QWidget, p: dict[str, str]) -> QColor:
+    """Walk ancestors to resolve the painted background behind a QComboBox corner."""
+    cur = widget.parentWidget()
+    while cur is not None:
+        if cur.property("summaryStrip"):
+            return QColor(p["bg_surface_alt"])
+        if (
+            cur.property("card")
+            or cur.property("statCard")
+            or cur.property("sourceCard")
+            or isinstance(cur, QGroupBox)
+            or (isinstance(cur, QTabWidget) and not cur.property("borderless"))
+        ):
+            return QColor(p["bg_surface"])
+        if cur.objectName() == "PageHeaderBar" or cur.isWindow():
+            return QColor(p["bg_window"])
+        cur = cur.parentWidget()
+    return QColor(p["bg_window"])
+
+
+def _control_box_rect(r, inset: float) -> QRectF:
+    side = min(16.0, float(min(r.width(), r.height())))
+    if side < 8.0:
+        side = 14.0
+    return QRectF(
+        r.x() + (r.width() - side) * 0.5,
+        r.y() + (r.height() - side) * 0.5,
+        side,
+        side,
+    ).adjusted(inset, inset, -inset, -inset)
 
 
 class AppProxyStyle(QProxyStyle):
@@ -71,16 +106,11 @@ class AppProxyStyle(QProxyStyle):
     def _palette(self) -> dict[str, str]:
         return get_palette(self._theme)
 
-    def _arrow_color(
-        self,
-        option: QStyleOption,
-        widget: Optional[QWidget],
-    ) -> QColor:
+    def _arrow_color(self, option: QStyleOption, widget: Optional[QWidget]) -> QColor:
         p = self._palette()
-        enabled = bool(option.state & QStyle.StateFlag.State_Enabled)
-        if not enabled:
+        sf = QStyle.StateFlag
+        if not bool(option.state & sf.State_Enabled):
             return QColor(p["text_muted"])
-
         if widget is not None:
             try:
                 variant = str(widget.property("variant") or "")
@@ -90,40 +120,22 @@ class AppProxyStyle(QProxyStyle):
                 return QColor(p["cta_text"])
             if variant in ("danger", "success", "accent"):
                 return QColor("#FFFFFF")
-
-        hovered = bool(
-            option.state
-            & (QStyle.StateFlag.State_MouseOver | QStyle.StateFlag.State_Sunken)
-        )
+        hovered = bool(option.state & (sf.State_MouseOver | sf.State_Sunken))
         return QColor(p["text_primary"] if hovered else p["text_secondary"])
 
     def _draw_checkbox(
-        self,
-        option: QStyleOption,
-        painter: QPainter,
-        *,
-        is_item_view: bool = False,
+        self, option: QStyleOption, painter: QPainter, *, is_item_view: bool = False
     ) -> None:
         p = self._palette()
-        r = option.rect
-        side = min(16.0, float(min(r.width(), r.height())))
-        if side < 8.0:
-            side = 14.0
-        box = QRectF(
-            r.x() + (r.width() - side) * 0.5,
-            r.y() + (r.height() - side) * 0.5,
-            side,
-            side,
-        ).adjusted(0.5, 0.5, -0.5, -0.5)
-
-        enabled = bool(option.state & QStyle.StateFlag.State_Enabled)
-        checked = bool(option.state & QStyle.StateFlag.State_On)
-        indeterminate = bool(option.state & QStyle.StateFlag.State_NoChange)
-        hovered = bool(option.state & QStyle.StateFlag.State_MouseOver)
+        box = _control_box_rect(option.rect, 0.5)
+        sf = QStyle.StateFlag
+        enabled = bool(option.state & sf.State_Enabled)
+        checked = bool(option.state & sf.State_On)
+        indeterminate = bool(option.state & sf.State_NoChange)
+        hovered = bool(option.state & sf.State_MouseOver)
 
         painter.save()
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-
         if checked or indeterminate:
             if not enabled:
                 fill = QColor(p["btn_disabled_bg"])
@@ -131,23 +143,15 @@ class AppProxyStyle(QProxyStyle):
                 glyph_col = QColor(p.get("ctrl_disabled_glyph", p["btn_disabled_text"]))
             else:
                 fill = QColor(p["accent_hover"] if hovered else p["accent"])
-                border = fill
-                glyph_col = QColor("#FFFFFF")
+                border, glyph_col = fill, QColor("#FFFFFF")
 
             painter.setPen(QPen(border, 1.0))
             painter.setBrush(QBrush(fill))
             painter.drawRoundedRect(box, 4.0, 4.0)
-
-            pen = QPen(
-                glyph_col,
-                1.85,
-                Qt.PenStyle.SolidLine,
-                Qt.PenCapStyle.RoundCap,
-                Qt.PenJoinStyle.RoundJoin,
+            painter.setPen(
+                QPen(glyph_col, 1.85, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
             )
-            painter.setPen(pen)
             painter.setBrush(Qt.BrushStyle.NoBrush)
-
             if indeterminate:
                 y_mid = box.center().y()
                 painter.drawLine(
@@ -170,29 +174,18 @@ class AppProxyStyle(QProxyStyle):
             painter.setPen(QPen(border, 1.25))
             painter.setBrush(QBrush(fill))
             painter.drawRoundedRect(box, 4.0, 4.0)
-
         painter.restore()
 
     def _draw_radio(self, option: QStyleOption, painter: QPainter) -> None:
         p = self._palette()
-        r = option.rect
-        side = min(16.0, float(min(r.width(), r.height())))
-        if side < 8.0:
-            side = 14.0
-        circle = QRectF(
-            r.x() + (r.width() - side) * 0.5,
-            r.y() + (r.height() - side) * 0.5,
-            side,
-            side,
-        ).adjusted(0.6, 0.6, -0.6, -0.6)
-
-        enabled = bool(option.state & QStyle.StateFlag.State_Enabled)
-        checked = bool(option.state & QStyle.StateFlag.State_On)
-        hovered = bool(option.state & QStyle.StateFlag.State_MouseOver)
+        circle = _control_box_rect(option.rect, 0.6)
+        sf = QStyle.StateFlag
+        enabled = bool(option.state & sf.State_Enabled)
+        checked = bool(option.state & sf.State_On)
+        hovered = bool(option.state & sf.State_MouseOver)
 
         painter.save()
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-
         if checked:
             if not enabled:
                 fill = QColor(p["btn_disabled_bg"])
@@ -200,12 +193,10 @@ class AppProxyStyle(QProxyStyle):
                 dot = QColor(p.get("ctrl_disabled_glyph", p["btn_disabled_text"]))
             else:
                 fill = QColor(p["accent_hover"] if hovered else p["accent"])
-                border = fill
-                dot = QColor("#FFFFFF")
+                border, dot = fill, QColor("#FFFFFF")
             painter.setPen(QPen(border, 1.0))
             painter.setBrush(QBrush(fill))
             painter.drawEllipse(circle)
-
             dot_r = circle.width() * 0.21
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(QBrush(dot))
@@ -220,7 +211,6 @@ class AppProxyStyle(QProxyStyle):
             painter.setPen(QPen(border, 1.25))
             painter.setBrush(QBrush(fill))
             painter.drawEllipse(circle)
-
         painter.restore()
 
     def _draw_chevron(
@@ -236,12 +226,112 @@ class AppProxyStyle(QProxyStyle):
         avail = min(rect.width(), rect.height())
         side = min(max_side, max(min_side, avail)) if avail >= min_side else max(4.0, avail)
         target = QRectF(
-            rect.center().x() - side * 0.5,
-            rect.center().y() - side * 0.5,
-            side,
-            side,
+            rect.center().x() - side * 0.5, rect.center().y() - side * 0.5, side, side
         )
         paint_icon(painter, icon_name, target, color, stroke_width=stroke_width)
+
+    def _draw_combobox_arrow_bg(
+        self, option: QStyleOption, painter: QPainter, widget: QComboBox
+    ) -> None:
+        """Erase Fusion's drop-down bevel and restore crisp outer corner + border."""
+        p = self._palette()
+        sf = QStyle.StateFlag
+        enabled = bool(option.state & sf.State_Enabled)
+        hovered = bool(option.state & sf.State_MouseOver) or widget.underMouse()
+        focused = bool(option.state & sf.State_HasFocus) or widget.hasFocus()
+        fill_col = QColor(p["bg_input"] if enabled else p["bg_surface_alt"])
+        if not enabled:
+            border_col = QColor(p["border_subtle"])
+        elif focused:
+            border_col = QColor(p["accent"])
+        elif hovered:
+            border_col = QColor(p["border_strong"])
+        else:
+            border_col = QColor(p["border_default"])
+        bg_col = _resolve_combobox_outer_bg(widget, p)
+
+        wr = widget.rect()
+        outer_r = 7.0 if get_active_preset() == "fluent" else 6.0
+        border_rect = QRectF(
+            0.5, 0.5, max(1.0, float(wr.width()) - 1.0), max(1.0, float(wr.height()) - 1.0)
+        )
+        stroke_r = max(0.0, outer_r - 0.5)
+
+        opt_cb = QStyleOptionComboBox()
+        widget.initStyleOption(opt_cb)
+        sc_arrow = self.subControlRect(
+            QStyle.ComplexControl.CC_ComboBox, opt_cb, QStyle.SubControl.SC_ComboBoxArrow, widget
+        )
+        sc_edit = self.subControlRect(
+            QStyle.ComplexControl.CC_ComboBox, opt_cb, QStyle.SubControl.SC_ComboBoxEditField, widget
+        )
+        arrow_left = float(sc_arrow.left()) if sc_arrow.isValid() else float(option.rect.left() - 4)
+        min_x = float(sc_edit.right() + 1) if (widget.isEditable() and sc_edit.isValid()) else 2.0
+        left_x = max(min_x, min(float(option.rect.left() - 6), arrow_left - 1.0))
+        right_clip = QRectF(left_x, 0.0, max(1.0, float(wr.width()) - left_x), float(wr.height()))
+
+        right_path, body_path = QPainterPath(), QPainterPath()
+        right_path.addRect(right_clip)
+        body_path.addRoundedRect(border_rect, stroke_r, stroke_r)
+        outside_path = right_path.subtracted(body_path)
+
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setClipRect(right_clip, Qt.ClipOperation.IntersectClip)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QBrush(bg_col))
+        painter.drawPath(outside_path)
+        painter.setBrush(QBrush(fill_col))
+        painter.drawPath(body_path)
+        painter.setPen(QPen(border_col, 1.0))
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawRoundedRect(border_rect, stroke_r, stroke_r)
+        painter.restore()
+
+    def _draw_spin_bg(
+        self,
+        element: QStyle.PrimitiveElement,
+        option: QStyleOption,
+        painter: QPainter,
+        widget: QAbstractSpinBox,
+    ) -> QRectF:
+        p = self._palette()
+        sf = QStyle.StateFlag
+        enabled = bool(option.state & sf.State_Enabled)
+        hovered = bool(option.state & sf.State_MouseOver)
+        fill_col = QColor(
+            p["bg_surface_alt"] if not enabled else (p["bg_hover"] if hovered else p["bg_input"])
+        )
+        wr = widget.rect()
+        opt_sb = QStyleOptionSpinBox()
+        widget.initStyleOption(opt_sb)
+        up_rect = self.subControlRect(
+            QStyle.ComplexControl.CC_SpinBox, opt_sb, QStyle.SubControl.SC_SpinBoxUp, widget
+        )
+        le = widget.lineEdit()
+        le_right = float(le.geometry().right()) if le is not None else 0.0
+        left_x = max(2.0, min(float(option.rect.left() - 4), le_right))
+        if up_rect.isValid():
+            left_x = max(left_x, float(up_rect.left()))
+        right_x = float(wr.width() - 1.0)
+        mid_y = float(wr.height()) * 0.5
+        if element == QStyle.PrimitiveElement.PE_IndicatorSpinUp:
+            cover = QRectF(left_x, 1.0, max(10.0, right_x - left_x), max(4.0, mid_y - 1.0))
+        else:
+            cover = QRectF(left_x, mid_y, max(10.0, right_x - left_x), max(4.0, wr.height() - mid_y - 1.0))
+        painter.save()
+        clip = QPainterPath()
+        clip.addRoundedRect(
+            QRectF(1.0, 1.0, max(2.0, wr.width() - 2.0), max(2.0, wr.height() - 2.0)), 3.5, 3.5
+        )
+        painter.setClipPath(clip)
+        painter.fillRect(cover, fill_col)
+        painter.setPen(QPen(QColor(p["border_subtle"]), 1.0))
+        painter.drawLine(QPointF(left_x, cover.top() + 0.5), QPointF(left_x, cover.bottom() - 0.5))
+        if element == QStyle.PrimitiveElement.PE_IndicatorSpinDown:
+            painter.drawLine(QPointF(left_x, mid_y), QPointF(right_x - 1.0, mid_y))
+        painter.restore()
+        return cover
 
     def drawPrimitive(
         self,
@@ -252,118 +342,62 @@ class AppProxyStyle(QProxyStyle):
     ) -> None:
         pe = QStyle.PrimitiveElement
         if element == pe.PE_FrameFocusRect:
-            # Suppress dotted Qt focus rectangles globally
+            return
+
+        if element == pe.PE_FrameTabWidget:
+            if widget is not None and bool(widget.property("borderless")):
+                return
+            p = self._palette()
+            r = QRectF(option.rect).adjusted(0.5, 0.5, -0.5, -0.5)
+            if r.width() > 1.0 and r.height() > 1.0:
+                painter.save()
+                painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+                painter.setPen(QPen(QColor(p["border_default"]), 1.0))
+                painter.setBrush(QBrush(QColor(p["bg_surface"])))
+                painter.drawRoundedRect(r, 7.5, 7.5)
+                painter.restore()
             return
 
         if element == pe.PE_IndicatorCheckBox:
             self._draw_checkbox(option, painter, is_item_view=False)
             return
-
         if element == pe.PE_IndicatorItemViewItemCheck:
             self._draw_checkbox(option, painter, is_item_view=True)
             return
-
         if element == pe.PE_IndicatorRadioButton:
             self._draw_radio(option, painter)
             return
 
-        if element in (
-            pe.PE_IndicatorArrowDown,
-            pe.PE_IndicatorArrowUp,
-            pe.PE_IndicatorArrowLeft,
-            pe.PE_IndicatorArrowRight,
-        ):
-            name_map = {
-                pe.PE_IndicatorArrowDown: "chevron-down",
-                pe.PE_IndicatorArrowUp: "chevron-up",
-                pe.PE_IndicatorArrowLeft: "chevron-left",
-                pe.PE_IndicatorArrowRight: "chevron-right",
-            }
+        arrow_names = {
+            pe.PE_IndicatorArrowDown: "chevron-down",
+            pe.PE_IndicatorArrowUp: "chevron-up",
+            pe.PE_IndicatorArrowLeft: "chevron-left",
+            pe.PE_IndicatorArrowRight: "chevron-right",
+        }
+        if element in arrow_names:
             if element == pe.PE_IndicatorArrowDown and isinstance(widget, QComboBox):
-                # Erase Fusion's default bevel on the unstyled drop-down area
-                p = self._palette()
-                enabled = bool(option.state & QStyle.StateFlag.State_Enabled)
-                fill_col = QColor(p["bg_input"] if enabled else p["bg_surface_alt"])
-                wr = widget.rect()
-                left_x = float(max(2, option.rect.left() - 8))
-                cover = QRectF(
-                    left_x,
-                    1.0,
-                    float(max(14, wr.width() - left_x - 1.0)),
-                    float(max(4, wr.height() - 2.0)),
-                )
-                painter.save()
-                painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-                painter.setPen(Qt.PenStyle.NoPen)
-                painter.setBrush(QBrush(fill_col))
-                painter.drawRoundedRect(cover, 5.0, 5.0)
-                painter.restore()
-            col = self._arrow_color(option, widget)
+                self._draw_combobox_arrow_bg(option, painter, widget)
             self._draw_chevron(
-                name_map[element],
+                arrow_names[element],
                 QRectF(option.rect),
                 painter,
-                col,
+                self._arrow_color(option, widget),
                 max_side=11.5,
                 stroke_width=1.6,
             )
             return
 
         if element in (pe.PE_IndicatorSpinUp, pe.PE_IndicatorSpinDown):
-            if isinstance(widget, QAbstractSpinBox):
-                p = self._palette()
-                enabled = bool(option.state & QStyle.StateFlag.State_Enabled)
-                hovered = bool(option.state & QStyle.StateFlag.State_MouseOver)
-                if not enabled:
-                    fill_col = QColor(p["bg_surface_alt"])
-                elif hovered:
-                    fill_col = QColor(p["bg_hover"])
-                else:
-                    fill_col = QColor(p["bg_input"])
-                wr = widget.rect()
-                opt_sb = QStyleOptionSpinBox()
-                widget.initStyleOption(opt_sb)
-                up_rect = self.subControlRect(
-                    QStyle.ComplexControl.CC_SpinBox,
-                    opt_sb,
-                    QStyle.SubControl.SC_SpinBoxUp,
-                    widget,
-                )
-                le = widget.lineEdit()
-                le_right = float(le.geometry().right()) if le is not None else 0.0
-                left_x = max(2.0, min(float(option.rect.left() - 4), le_right))
-                if up_rect.isValid():
-                    left_x = max(left_x, float(up_rect.left()))
-                right_x = float(wr.width() - 1.0)
-                mid_y = float(wr.height()) * 0.5
-                if element == pe.PE_IndicatorSpinUp:
-                    cover = QRectF(left_x, 1.0, max(10.0, right_x - left_x), max(4.0, mid_y - 1.0))
-                else:
-                    cover = QRectF(left_x, mid_y, max(10.0, right_x - left_x), max(4.0, wr.height() - mid_y - 1.0))
-                painter.save()
-                clip = QPainterPath()
-                clip.addRoundedRect(
-                    QRectF(1.0, 1.0, max(2.0, wr.width() - 2.0), max(2.0, wr.height() - 2.0)),
-                    3.5,
-                    3.5,
-                )
-                painter.setClipPath(clip)
-                painter.fillRect(cover, fill_col)
-                painter.setPen(QPen(QColor(p["border_subtle"]), 1.0))
-                painter.drawLine(QPointF(left_x, cover.top() + 0.5), QPointF(left_x, cover.bottom() - 0.5))
-                if element == pe.PE_IndicatorSpinDown:
-                    painter.drawLine(QPointF(left_x, mid_y), QPointF(right_x - 1.0, mid_y))
-                painter.restore()
-                chev_rect = cover
-            else:
-                chev_rect = QRectF(option.rect)
-            icon_name = "chevron-up" if element == pe.PE_IndicatorSpinUp else "chevron-down"
-            col = self._arrow_color(option, widget)
+            chev_rect = (
+                self._draw_spin_bg(element, option, painter, widget)
+                if isinstance(widget, QAbstractSpinBox)
+                else QRectF(option.rect)
+            )
             self._draw_chevron(
-                icon_name,
+                "chevron-up" if element == pe.PE_IndicatorSpinUp else "chevron-down",
                 chev_rect,
                 painter,
-                col,
+                self._arrow_color(option, widget),
                 max_side=9.0,
                 min_side=8.0,
                 stroke_width=1.55,
@@ -374,54 +408,58 @@ class AppProxyStyle(QProxyStyle):
             p = self._palette()
             enabled = bool(option.state & QStyle.StateFlag.State_Enabled)
             col = QColor(p["accent"] if enabled else p["text_muted"])
-            self._draw_chevron(
-                "check",
-                QRectF(option.rect),
-                painter,
-                col,
-                max_side=13.0,
-                stroke_width=1.8,
-            )
+            self._draw_chevron("check", QRectF(option.rect), painter, col, max_side=13.0, stroke_width=1.8)
             return
 
         if element == pe.PE_IndicatorHeaderArrow:
             p = self._palette()
-            col = QColor(p["accent"])
             icon_name = "chevron-down"
             if isinstance(option, QStyleOptionHeader):
                 if option.sortIndicator == QStyleOptionHeader.SortIndicator.SortDown:
                     icon_name = "chevron-up"
-                elif option.sortIndicator == QStyleOptionHeader.SortIndicator.SortUp:
-                    icon_name = "chevron-down"
             self._draw_chevron(
-                icon_name,
-                QRectF(option.rect),
-                painter,
-                col,
-                max_side=10.5,
-                stroke_width=1.7,
+                icon_name, QRectF(option.rect), painter, QColor(p["accent"]), max_side=10.5, stroke_width=1.7
             )
             return
 
         if element == pe.PE_IndicatorBranch:
-            # Clean minimal chevron without legacy dotted tree lines
-            if bool(option.state & QStyle.StateFlag.State_Children):
+            sf = QStyle.StateFlag
+            if bool(option.state & sf.State_Children):
                 p = self._palette()
-                hovered = bool(option.state & QStyle.StateFlag.State_MouseOver)
-                col = QColor(p["text_primary"] if hovered else p["text_secondary"])
-                opened = bool(option.state & QStyle.StateFlag.State_Open)
-                icon_name = "chevron-down" if opened else "chevron-right"
-                self._draw_chevron(
-                    icon_name,
-                    QRectF(option.rect),
-                    painter,
-                    col,
-                    max_side=12.0,
-                    stroke_width=1.6,
-                )
+                col = QColor(p["text_primary"] if (option.state & sf.State_MouseOver) else p["text_secondary"])
+                icon_name = "chevron-down" if (option.state & sf.State_Open) else "chevron-right"
+                self._draw_chevron(icon_name, QRectF(option.rect), painter, col, max_side=12.0, stroke_width=1.6)
             return
 
         super().drawPrimitive(element, option, painter, widget)
+
+    def drawControl(
+        self,
+        element: QStyle.ControlElement,
+        option: QStyleOption,
+        painter: QPainter,
+        widget: Optional[QWidget] = None,
+    ) -> None:
+        if element == QStyle.ControlElement.CE_Splitter:
+            p = self._palette()
+            r = QRectF(option.rect)
+            sf = QStyle.StateFlag
+            hovered = bool(option.state & sf.State_MouseOver)
+            painter.save()
+            if hovered:
+                painter.fillRect(r, QColor(p["accent_soft"]))
+            painter.setPen(QPen(QColor(p["accent"] if hovered else p["border_subtle"]), 1.0))
+            if bool(option.state & sf.State_Horizontal):
+                x = float(int(r.center().x())) + 0.5
+                y0 = r.top() + 4.0
+                painter.drawLine(QPointF(x, y0), QPointF(x, max(y0, r.bottom() - 4.0)))
+            else:
+                y = float(int(r.center().y())) + 0.5
+                x0 = r.left() + 4.0
+                painter.drawLine(QPointF(x0, y), QPointF(max(x0, r.right() - 4.0), y))
+            painter.restore()
+            return
+        super().drawControl(element, option, painter, widget)
 
     def pixelMetric(
         self,
@@ -451,19 +489,14 @@ class AppProxyStyle(QProxyStyle):
         returnData=None,
     ) -> int:
         sh = QStyle.StyleHint
-        if hint == sh.SH_EtchDisabledText:
+        if hint in (sh.SH_EtchDisabledText, sh.SH_DrawMenuBarSeparator):
             return 0
         if hint == sh.SH_ItemView_ShowDecorationSelected:
             return 1
-        if hint == sh.SH_DrawMenuBarSeparator:
-            return 0
         return super().styleHint(hint, option, widget, returnData)
 
 
-def install_app_style(
-    app: QApplication,
-    theme: str = "light",
-) -> AppProxyStyle:
+def install_app_style(app: QApplication, theme: str = "light") -> AppProxyStyle:
     """Install (or update) ``AppProxyStyle`` on ``app``."""
     existing = getattr(app, _STYLE_ATTR, None)
     if isinstance(existing, AppProxyStyle):
@@ -478,11 +511,10 @@ def install_app_style(
 def sync_app_style_theme(theme: str) -> None:
     """Update the active ``AppProxyStyle`` theme if installed."""
     app = QApplication.instance()
-    if not isinstance(app, QApplication):
-        return
-    proxy = getattr(app, _STYLE_ATTR, None)
-    if isinstance(proxy, AppProxyStyle):
-        proxy.set_theme(theme)
+    if isinstance(app, QApplication):
+        proxy = getattr(app, _STYLE_ATTR, None)
+        if isinstance(proxy, AppProxyStyle):
+            proxy.set_theme(theme)
 
 
 def _normalize_appearance_args(
@@ -508,57 +540,36 @@ def _normalize_appearance_args(
 def _build_qpalette_cached(norm_theme: str, eff_preset: str) -> QPalette:
     p = get_palette(norm_theme, preset=eff_preset)
     pal = QPalette()
-    win_col = QColor(p["bg_window"])
-    base_col = QColor(p["bg_input"])
-    alt_col = QColor(p["bg_surface_alt"])
-    surf_col = QColor(p["bg_surface"])
-    fg_col = QColor(p["text_primary"])
-    disabled_fg = QColor(p["btn_disabled_text"])
-    disabled_bg = QColor(p["btn_disabled_bg"])
-    accent_col = QColor(p["accent"])
-    placeholder_col = QColor(p["text_muted"])
+    cr, cg = QPalette.ColorRole, QPalette.ColorGroup
+    win_col, base_col = QColor(p["bg_window"]), QColor(p["bg_input"])
+    alt_col, surf_col = QColor(p["bg_surface_alt"]), QColor(p["bg_surface"])
+    fg_col, dis_fg = QColor(p["text_primary"]), QColor(p["btn_disabled_text"])
+    dis_bg, accent_col = QColor(p["btn_disabled_bg"]), QColor(p["accent"])
+    ph_col = QColor(p["text_muted"])
 
     active_roles = (
-        (QPalette.ColorRole.Window, win_col),
-        (QPalette.ColorRole.WindowText, fg_col),
-        (QPalette.ColorRole.Base, base_col),
-        (QPalette.ColorRole.AlternateBase, alt_col),
-        (QPalette.ColorRole.ToolTipBase, surf_col),
-        (QPalette.ColorRole.ToolTipText, fg_col),
-        (QPalette.ColorRole.Text, fg_col),
-        (QPalette.ColorRole.Button, surf_col),
-        (QPalette.ColorRole.ButtonText, fg_col),
-        (QPalette.ColorRole.Highlight, accent_col),
-        (QPalette.ColorRole.HighlightedText, QColor("#FFFFFF")),
-        (QPalette.ColorRole.PlaceholderText, placeholder_col),
+        (cr.Window, win_col), (cr.WindowText, fg_col), (cr.Base, base_col),
+        (cr.AlternateBase, alt_col), (cr.ToolTipBase, surf_col), (cr.ToolTipText, fg_col),
+        (cr.Text, fg_col), (cr.Button, surf_col), (cr.ButtonText, fg_col),
+        (cr.Highlight, accent_col), (cr.HighlightedText, QColor("#FFFFFF")),
+        (cr.PlaceholderText, ph_col),
     )
-    for group in (QPalette.ColorGroup.Active, QPalette.ColorGroup.Inactive):
+    for group in (cg.Active, cg.Inactive):
         for role, col in active_roles:
             pal.setColor(group, role, col)
 
     disabled_roles = (
-        (QPalette.ColorRole.Window, win_col),
-        (QPalette.ColorRole.WindowText, disabled_fg),
-        (QPalette.ColorRole.Base, alt_col),
-        (QPalette.ColorRole.AlternateBase, alt_col),
-        (QPalette.ColorRole.ToolTipBase, surf_col),
-        (QPalette.ColorRole.ToolTipText, disabled_fg),
-        (QPalette.ColorRole.Text, disabled_fg),
-        (QPalette.ColorRole.Button, disabled_bg),
-        (QPalette.ColorRole.ButtonText, disabled_fg),
-        (QPalette.ColorRole.Highlight, alt_col),
-        (QPalette.ColorRole.HighlightedText, disabled_fg),
-        (QPalette.ColorRole.PlaceholderText, disabled_fg),
+        (cr.Window, win_col), (cr.WindowText, dis_fg), (cr.Base, alt_col),
+        (cr.AlternateBase, alt_col), (cr.ToolTipBase, surf_col), (cr.ToolTipText, dis_fg),
+        (cr.Text, dis_fg), (cr.Button, dis_bg), (cr.ButtonText, dis_fg),
+        (cr.Highlight, alt_col), (cr.HighlightedText, dis_fg), (cr.PlaceholderText, dis_fg),
     )
     for role, col in disabled_roles:
-        pal.setColor(QPalette.ColorGroup.Disabled, role, col)
+        pal.setColor(cg.Disabled, role, col)
     return pal
 
 
-def build_qpalette(
-    theme: str = "light",
-    preset: Optional[str] = None,
-) -> QPalette:
+def build_qpalette(theme: str = "light", preset: Optional[str] = None) -> QPalette:
     """Build a native ``QPalette`` mapped cleanly from ``get_palette(theme, preset)``."""
     norm, eff_preset, _ = _normalize_appearance_args(theme, preset, None)
     return QPalette(_build_qpalette_cached(norm, eff_preset))
@@ -577,11 +588,11 @@ class ThemePopupStyler(QObject):
     ) -> None:
         super().__init__(app)
         self._app = app
-        self._theme: str = ""
-        self._preset: str = ""
-        self._density: str = ""
-        self._key: str = ""
-        self._palette: QPalette = QPalette()
+        self._theme = ""
+        self._preset = ""
+        self._density = ""
+        self._key = ""
+        self._palette = QPalette()
         self.set_appearance(theme, preset=preset, density=density)
         app.installEventFilter(self)
 
@@ -601,15 +612,20 @@ class ThemePopupStyler(QObject):
         new_key = f"{norm}|{eff_preset}|{eff_density}"
         if new_key == self._key:
             return False
-        self._theme = norm
-        self._preset = eff_preset
-        self._density = eff_density
-        self._key = new_key
+        self._theme, self._preset, self._density, self._key = norm, eff_preset, eff_density, new_key
         self._palette = build_qpalette(norm, preset=eff_preset)
         for widget in self._app.topLevelWidgets():
             if widget.isVisible():
                 self.style_widget(widget)
         return True
+
+    def _resolve_popup_qss(self, kind: str) -> str:
+        fn = build_popup_stylesheet if callable(build_popup_stylesheet) else getattr(
+            _theme_mod, "build_popup_stylesheet", None
+        )
+        if callable(fn):
+            return fn(self._theme, kind, preset=self._preset, density=self._density)
+        return build_stylesheet(self._theme, preset=self._preset, density=self._density)
 
     def style_widget(self, widget: QWidget) -> bool:
         """Apply cached QSS & palette to a popup/dialog if its appearance key is stale."""
@@ -629,15 +645,12 @@ class ThemePopupStyler(QObject):
         widget.setProperty(_STYLED_KEY_PROP, self._key)
         widget.setPalette(self._palette)
         if is_menu or is_dialog:
-            widget.setStyleSheet(
-                build_stylesheet(self._theme, preset=self._preset, density=self._density)
-            )
+            widget.setStyleSheet(self._resolve_popup_qss("menu" if is_menu else "dialog"))
         return True
 
     def eventFilter(self, watched: QObject, event: QEvent) -> bool:
         try:
-            ev_type = event.type()
-            if ev_type == QEvent.Type.Polish or ev_type == QEvent.Type.Show:
+            if event.type() in (QEvent.Type.Polish, QEvent.Type.Show):
                 if isinstance(watched, QWidget):
                     self.style_widget(watched)
         except RuntimeError:
@@ -662,9 +675,7 @@ def install_theme_popup_styler(
     return styler
 
 
-def get_theme_popup_styler(
-    app: Optional[QApplication] = None,
-) -> Optional[ThemePopupStyler]:
+def get_theme_popup_styler(app: Optional[QApplication] = None) -> Optional[ThemePopupStyler]:
     """Return the installed ``ThemePopupStyler`` if present."""
     target = app if app is not None else QApplication.instance()
     if not isinstance(target, QApplication):
@@ -690,59 +701,195 @@ def sync_app_palette_and_popups(
         target.setPalette(pal)
         QToolTip.setPalette(pal)
         setattr(target, _PALETTE_KEY_ATTR, pal_key)
-    return install_theme_popup_styler(
-        target,
-        norm,
-        preset=eff_preset,
-        density=eff_density,
-    )
+    return install_theme_popup_styler(target, norm, preset=eff_preset, density=eff_density)
 
 
-def _apply_widget_qss_if_stale(
-    widget: QWidget,
-    qss: str,
-    appearance_key: object,
-) -> None:
+def _apply_widget_qss_if_stale(widget: QWidget, qss: str, appearance_key: object) -> None:
     if appearance_key is None or widget.property(_SCOPED_QSS_KEY_PROP) != appearance_key:
         widget.setStyleSheet(qss)
         widget.setProperty(_SCOPED_QSS_KEY_PROP, appearance_key)
 
 
-def apply_scoped_view_stylesheet(
-    view: QWidget,
+def _extract_appearance_tuple(appearance_key: object) -> tuple[str, str, str]:
+    if isinstance(appearance_key, tuple) and len(appearance_key) >= 3:
+        return _normalize_appearance_args(
+            str(appearance_key[0]),
+            None if appearance_key[1] is None else str(appearance_key[1]),
+            None if appearance_key[2] is None else str(appearance_key[2]),
+        )
+    return _normalize_appearance_args("light", None, None)
+
+
+def _resolve_tabbar_qss(
+    theme: str, variant: str, preset: str, density: str, fallback_qss: str
+) -> str:
+    fn = build_tabbar_stylesheet if callable(build_tabbar_stylesheet) else getattr(
+        _theme_mod, "build_tabbar_stylesheet", None
+    )
+    if callable(fn):
+        return fn(theme, variant, preset=preset, density=density)
+    return fallback_qss
+
+
+def _is_inside_card_frame(child: QWidget, root: QWidget) -> bool:
+    anc = child.parentWidget()
+    while anc is not None:
+        if isinstance(anc, QFrame) and bool(anc.property("card")):
+            return True
+        if anc is root:
+            break
+        anc = anc.parentWidget()
+    return False
+
+
+def _is_split_stack(stack: QStackedWidget) -> bool:
+    cur = stack.currentIndex()
+    for i in range(stack.count()):
+        if i == cur:
+            continue
+        page = stack.widget(i)
+        if page is None:
+            continue
+        if (
+            isinstance(page, QTabWidget)
+            or page.findChild(QTabWidget) is not None
+            or len(page.findChildren(QWidget)) >= 25
+        ):
+            return True
+    return False
+
+
+def _has_split_container(widget: QWidget) -> bool:
+    if isinstance(widget, QFrame) and bool(widget.property("card")):
+        return False
+    for tw in widget.findChildren(QTabWidget):
+        if not _is_inside_card_frame(tw, widget):
+            return True
+    for sw in widget.findChildren(QStackedWidget):
+        if sw.objectName() == "qt_tabwidget_stackedwidget" or isinstance(
+            sw.parentWidget(), QTabWidget
+        ):
+            continue
+        if not _is_inside_card_frame(sw, widget) and _is_split_stack(sw):
+            return True
+    return False
+
+
+def _set_pending_qss(
+    widget: QWidget, qss: Optional[str], appearance_key: object
+) -> None:
+    setattr(widget, _SCOPED_PENDING_QSS_ATTR, qss)
+    setattr(widget, _SCOPED_PENDING_KEY_ATTR, appearance_key)
+
+
+class _DeferredShowFilter(QObject):
+    """Applies deferred scoped QSS as soon as an explicitly hidden widget is shown."""
+
+    def eventFilter(self, watched: QObject, event: QEvent) -> bool:
+        try:
+            if event.type() in (QEvent.Type.Show, QEvent.Type.ShowToParent):
+                if isinstance(watched, QWidget) and not watched.isHidden():
+                    pending_qss = getattr(watched, _SCOPED_PENDING_QSS_ATTR, None)
+                    if pending_qss is not None:
+                        pending_key = getattr(watched, _SCOPED_PENDING_KEY_ATTR, None)
+                        _set_pending_qss(watched, None, None)
+                        _apply_scoped_recursive(
+                            watched, pending_qss, pending_key, allow_defer=False
+                        )
+        except RuntimeError:
+            return False
+        return False
+
+
+def _defer_until_show(widget: QWidget, qss: str, appearance_key: object) -> None:
+    _set_pending_qss(widget, qss, appearance_key)
+    if getattr(widget, _SCOPED_SHOW_HOOKED_ATTR, False):
+        return
+    app = QApplication.instance()
+    holder = app if isinstance(app, QApplication) else widget
+    flt = getattr(holder, _SHOW_FILTER_ATTR, None)
+    if not isinstance(flt, _DeferredShowFilter):
+        flt = _DeferredShowFilter(holder)
+        setattr(holder, _SHOW_FILTER_ATTR, flt)
+    widget.installEventFilter(flt)
+    setattr(widget, _SCOPED_SHOW_HOOKED_ATTR, True)
+
+
+def _hook_container_changed(container: QTabWidget | QStackedWidget) -> None:
+    if getattr(container, _SCOPED_STACK_HOOKED_ATTR, False):
+        return
+    cont_ref = weakref.ref(container)
+
+    def _on_changed(index: int) -> None:
+        cont = cont_ref()
+        if cont is None:
+            return
+        page = cont.widget(index)
+        pending_qss = getattr(cont, _SCOPED_PENDING_QSS_ATTR, None)
+        if page is None or pending_qss is None:
+            return
+        pending_key = getattr(cont, _SCOPED_PENDING_KEY_ATTR, None)
+        _apply_scoped_recursive(page, pending_qss, pending_key, allow_defer=False)
+
+    container.currentChanged.connect(_on_changed)
+    setattr(container, _SCOPED_STACK_HOOKED_ATTR, True)
+
+
+def _apply_scoped_recursive(
+    widget: QWidget,
     qss: str,
     appearance_key: object,
+    *,
+    allow_defer: bool = True,
 ) -> None:
-    """Apply view QSS, scoping ``CompareView`` to header + active mode page."""
-    mode_stack = getattr(view, "_mode_stack", None)
-    header = getattr(view, "_header", None)
-    if isinstance(mode_stack, QStackedWidget) and isinstance(header, QWidget):
-        if view.styleSheet():
-            view.setStyleSheet("")
-        _apply_widget_qss_if_stale(header, qss, appearance_key)
-        setattr(mode_stack, _SCOPED_PENDING_QSS_ATTR, qss)
-        setattr(mode_stack, _SCOPED_PENDING_KEY_ATTR, appearance_key)
-        current = mode_stack.currentWidget()
+    if isinstance(widget, QTabWidget):
+        if widget.styleSheet():
+            widget.setStyleSheet("")
+        norm, eff_preset, eff_density = _extract_appearance_tuple(appearance_key)
+        variant = (
+            "dedup_compact"
+            if widget.objectName() == "DedupResultTabs"
+            else ("subtabs" if bool(widget.property("subtabs")) else "normal")
+        )
+        bar = widget.tabBar()
+        if bar is not None:
+            tab_qss = _resolve_tabbar_qss(norm, variant, eff_preset, eff_density, qss)
+            _apply_widget_qss_if_stale(bar, tab_qss, (appearance_key, variant))
+        widget.update()
+        _set_pending_qss(widget, qss, appearance_key)
+        _hook_container_changed(widget)
+        current = widget.currentWidget()
         if current is not None:
-            _apply_widget_qss_if_stale(current, qss, appearance_key)
-        if not getattr(mode_stack, _SCOPED_STACK_HOOKED_ATTR, False):
-            stack_ref = weakref.ref(mode_stack)
-
-            def _on_mode_changed(index: int) -> None:
-                stack = stack_ref()
-                if stack is None:
-                    return
-                page = stack.widget(index)
-                if page is None:
-                    return
-                pending_qss = getattr(stack, _SCOPED_PENDING_QSS_ATTR, None)
-                pending_key = getattr(stack, _SCOPED_PENDING_KEY_ATTR, None)
-                if pending_qss is None:
-                    return
-                _apply_widget_qss_if_stale(page, pending_qss, pending_key)
-
-            mode_stack.currentChanged.connect(_on_mode_changed)
-            setattr(mode_stack, _SCOPED_STACK_HOOKED_ATTR, True)
+            _apply_scoped_recursive(current, qss, appearance_key, allow_defer=False)
         return
 
-    view.setStyleSheet(qss)
+    if isinstance(widget, QStackedWidget) and _is_split_stack(widget):
+        if widget.styleSheet():
+            widget.setStyleSheet("")
+        _set_pending_qss(widget, qss, appearance_key)
+        _hook_container_changed(widget)
+        current = widget.currentWidget()
+        if current is not None:
+            _apply_scoped_recursive(current, qss, appearance_key, allow_defer=False)
+        return
+
+    if allow_defer and not widget.isWindow() and widget.isHidden():
+        _defer_until_show(widget, qss, appearance_key)
+        return
+
+    if _has_split_container(widget):
+        if widget.styleSheet():
+            widget.setStyleSheet("")
+        _set_pending_qss(widget, None, None)
+        for child in widget.children():
+            if isinstance(child, QWidget) and not isinstance(child, QSplitterHandle):
+                _apply_scoped_recursive(child, qss, appearance_key, allow_defer=True)
+        return
+
+    _set_pending_qss(widget, None, None)
+    _apply_widget_qss_if_stale(widget, qss, appearance_key)
+
+
+def apply_scoped_view_stylesheet(view: QWidget, qss: str, appearance_key: object) -> None:
+    """Apply view QSS recursively, scoping inactive tabs/stacks and hidden panels."""
+    _apply_scoped_recursive(view, qss, appearance_key, allow_defer=False)
