@@ -7,7 +7,7 @@ import re
 from typing import Optional
 
 _VALID_VIEWS = frozenset({"library", "import", "tables", "compare", "duplicates", "settings", "all"})
-_VALID_POPUP_KINDS = frozenset({"dialog", "menu"})
+_VALID_POPUP_KINDS = frozenset({"dialog", "menu", "combo"})
 _VALID_TABBAR_VARIANTS = frozenset({"normal", "subtabs", "dedup_compact"})
 
 _INPUT_WIDGETS = {"line": "QLineEdit", "plain": "QPlainTextEdit", "text": "QTextEdit", "spin": "QSpinBox", "combo": "QComboBox"}
@@ -62,7 +62,9 @@ def _render(tmpl: str, tok: dict[str, str]) -> str:
     return _TOK_RE.sub(lambda m: tok[m.group(1)], tmpl)
 
 
-def _build_inputs_css(tok: dict[str, str], kinds_csv: str) -> str:
+def _build_inputs_css(
+    tok: dict[str, str], kinds_csv: str, *, include_combo_popup: bool = False
+) -> str:
     kinds = [k.strip() for k in kinds_csv.split(",") if k.strip()]
     sels = [_INPUT_WIDGETS[k] for k in kinds if k in _INPUT_WIDGETS]
     if not sels:
@@ -83,7 +85,7 @@ def _build_inputs_css(tok: dict[str, str], kinds_csv: str) -> str:
     if "spin" in kinds:
         parts.append("QSpinBox{min-height:22px;padding: 3px 4px 3px 8px;}\nQSpinBox QLineEdit{border:none;background:transparent;padding: 0px 4px 0px 2px;margin:0px;min-height:0px;}")
     parts.extend([f"{hov}{{border-color:@br;}}", f"{foc}{{@b1 @ac;}}", f"{dis}{{@bc:@ba;color:@dt;border-color:@bl;}}"])
-    if "combo" in kinds:
+    if include_combo_popup and "combo" in kinds:
         parts.append("QComboBox QAbstractItemView{@bc:@bs;color:@tp;@b1 @bd;border-radius:6px;padding:3px;selection-background-color:@bx;selection-color:@tp;outline:none;}")
     return _render("\n".join(parts), tok)
 
@@ -202,7 +204,7 @@ _SECTION_TEMPLATES: dict[str, str] = {
     "global_window": "QMainWindow,QDialog{@bc:@bw;color:@tp;font-family:@ui;font-size:13px;}",
     "dialog_window": "QDialog{@bc:@bw;color:@tp;font-family:@ui;font-size:13px;}",
     "base": (
-        "QWidget{color:@tp;font-family:@ui;font-size:13px;}\nQLabel{background:transparent;}\n"
+        "QLabel{background:transparent;}\n"
         'QLabel[role="title"],QLabel[role="page-title"]{font-size:16px;@fw;color:@tp;}\n'
         'QLabel[role="section"]{font-size:13px;@fw;color:@tp;}\n'
         'QLabel[role="subtitle"]{font-size:12px;color:@ts;}\nQLabel[role="muted"]{font-size:12px;color:@tm;}'
@@ -211,7 +213,7 @@ _SECTION_TEMPLATES: dict[str, str] = {
     "mono": 'QLabel[mono="true"],QLineEdit[mono="true"],QPlainTextEdit[mono="true"]{font-family:@mn;}',
     "metric_pill": 'QPushButton[metricPill="warning"]{@bc:@ws;color:@wr;@b1 @wb;border-radius:11px;padding: 2px 9px;font-size:11px;@fw;min-height:18px;}\nQPushButton[metricPill="warning"]:hover{border-color:@wr;}',
     "divider": "QFrame#SidebarDivider{@bc:@bd;max-height:1px;min-height:1px;}",
-    "sidebar_base": "QWidget{color:@tp;font-family:@ui;font-size:13px;}\nQLabel{background:transparent;}",
+    "sidebar_base": "QLabel{background:transparent;}",
     "sidebar_badge_muted": 'QLabel[badge="muted"]{border-radius:10px;padding: 2px 8px;font-size:11px;@fw;@bc:@ba;color:@ts;@b1 @bd;}',
     "sidebar_btns": (
         "QPushButton{@bc:@bs;color:@tp;@b1 @bd;border-radius:6px;padding: 5px 12px;font-weight:500;min-height:20px;}\n"
@@ -233,8 +235,7 @@ _SECTION_TEMPLATES: dict[str, str] = {
         'QPushButton[nav="true"]:hover{@bc:@bh;color:@tp;}\nQPushButton[nav="true"]:checked{@bc:@bx;color:@tp;@fw;}\n'
         'QLabel[navBadge="muted"],QLabel[navBadge="warning"],QLabel[navBadge="accent"]{border-radius:9px;padding: 1px 6px;font-size:11px;@fw;}\n'
         'QLabel[navBadge="muted"]{@bc:@ba;color:@ts;@b1 @bl;}\n'
-        'QLabel[navBadge="warning"]{@bc:@ws;color:@wr;@b1 @wb;}\n'
-        'QLabel[navBadge="accent"]{@bc:@as;color:@ac;@b1 @ab;}'
+        'QLabel[navBadge="warning"]{@bc:@ws;color:@wr;@b1 @wb;}\nQLabel[navBadge="accent"]{@bc:@as;color:@ac;@b1 @ab;}'
     ),
     "header_bar": "QFrame#PageHeaderBar,QWidget#PageHeaderBar{@bc:@bw;border:none;border-bottom:1px solid @bd;}",
     "toolbar": 'QFrame[toolbar="true"]{@bc:transparent;border:none;}',
@@ -308,6 +309,7 @@ _SECTION_TEMPLATES: dict[str, str] = {
     ),
     "statusbar": "QStatusBar{@bc:@bw;border-top:1px solid @bd;color:@ts;font-size:12px;}",
     "tooltip": "QToolTip{@bc:@bs;color:@tp;@b1 @br;border-radius:6px;padding: 5px 8px;font-size:12px;}",
+    "combo_popup": "QComboBoxPrivateContainer,QAbstractItemView{@bc:@bs;color:@tp;@b1 @bd;border-radius:6px;padding:3px;selection-background-color:@bx;selection-color:@tp;outline:none;}",
 }
 
 
@@ -329,7 +331,9 @@ def _build_section_cached(section: str, norm_theme: str, eff_preset: str, eff_de
     if section.startswith("btn:"):
         return _build_btn_variant_css(tok, section[4:])
     if section.startswith("inputs:"):
-        return _build_inputs_css(tok, section[7:])
+        return _build_inputs_css(tok, section[7:], include_combo_popup=False)
+    if section.startswith("inputs_full:"):
+        return _build_inputs_css(tok, section[12:], include_combo_popup=True)
     if section.startswith("tabbar:"):
         return _build_tabbar_css(tok, section[7:])
     if section in ("tables", "tables_with_tree"):
@@ -351,23 +355,24 @@ def _join_sections(sections: tuple[str, ...], norm_theme: str, eff_preset: str, 
 
 
 _VIEW_SECTIONS: dict[str, tuple[str, ...]] = {
-    "library": ("base", "btns_core", "btns_split", "btn:primary", "btn:danger-outline", "btn:ghost", "metric_pill", "header_bar", "toolbar", "empty_well", "inputs:combo,line", "tables", "scrollbars"),
+    "library": ("base", "btns_core", "btns_split", "btn:primary", "btn:danger-outline", "btn:ghost", "metric_pill", "header_bar", "toolbar", "empty_well", "inputs:combo,line", "tables"),
     "import": ("base", "badges", "btns_core", "btns_split", "btn:primary", "btn:outline", "btn:ghost", "header_bar", "summary_strip", "empty_well", "dropzone", "checks:check", "tables", "progress", "scrollbars"),
     "tables": ("base", "badges", "btns_core", "btns_split", "btn:primary", "btn:outline", "btn:ghost", "btn:danger-outline", "header_bar", "toolbar", "summary_strip", "card", "empty_well", "dropzone", "divider", "inputs:combo,line", "checks:check,radio", "lists", "tables_studio", "tables", "progress", "scrollbars"),
     "compare": ("base", "badges", "btns_core", "btns_split", "btn:primary", "btn:outline", "btn:ghost", "header_bar", "summary_strip", "empty_well", "segmented", "inputs:combo,line,plain", "checks:check", "tables", "progress", "compare_ab", "filter_pills", "scrollbars"),
-    "duplicates": ("base", "badges", "btns_core", "btns_split", "btn:primary", "btn:danger", "btn:ghost", "header_bar", "toolbar", "empty_well", "segmented", "inputs:line", "tables", "scrollbars"),
+    "duplicates": ("base", "badges", "btns_core", "btns_split", "btn:primary", "btn:danger", "btn:ghost", "header_bar", "toolbar", "empty_well", "segmented", "inputs:line", "tables"),
     "settings": ("base", "mono", "badges", "btns_core", "btn:primary", "btn:danger-outline", "header_bar", "card", "empty_well", "inputs:combo,line,plain,spin", "checks:check", "lists", "tables", "scrollbars"),
-    "all": ("base", "base_extra", "mono", "badges", "metric_pill", "header_bar", "toolbar", "summary_strip", "card", "chrome_extra", "empty_well", "dropzone", "divider", "segmented", "btns_core", "btns_split", "btn:primary", "btn:accent", "btn:success", "btn:danger", "btn:danger-outline", "btn:danger-ghost", "btn:ghost", "btn:outline", "inputs:combo,line,plain,spin,text", "checks:check,radio", "tabbar:normal", "groupbox", "lists", "tables_studio", "tables_with_tree", "progress", "compare_ab", "filter_pills", "scrollbars"),
+    "all": ("base", "base_extra", "mono", "badges", "metric_pill", "header_bar", "toolbar", "summary_strip", "card", "chrome_extra", "empty_well", "dropzone", "divider", "segmented", "btns_core", "btns_split", "btn:primary", "btn:accent", "btn:success", "btn:danger", "btn:danger-outline", "btn:danger-ghost", "btn:ghost", "btn:outline", "inputs_full:combo,line,plain,spin,text", "checks:check,radio", "tabbar:normal", "groupbox", "lists", "tables_studio", "tables_with_tree", "progress", "compare_ab", "filter_pills", "scrollbars"),
 }
 
 _SIDEBAR_SECTIONS = ("sidebar_base", "sidebar_badge_muted", "sidebar_btns", "divider", "sidebar", "tooltip")
 _POPUP_DIALOG_SECTIONS = ("dialog_window", "base", "mono", "badges", "btns_core", "btn:primary", "btn:danger", "btn:danger-outline", "btn:ghost", "btn:outline", "inputs:combo,line,plain,spin", "checks:check,radio", "tables", "scrollbars", "card", "summary_strip", "tooltip")
 _POPUP_MENU_SECTIONS = ("menus", "tooltip")
+_POPUP_COMBO_SECTIONS = ("combo_popup", "scrollbars")
 _FULL_SECTIONS = (
     "global_window", "base", "base_extra", "mono", "badges", "metric_pill", "divider", "sidebar", "header_bar",
     "toolbar", "summary_strip", "card", "chrome_extra", "empty_well", "dropzone", "segmented", "btns_core",
     "btns_split", "btn:primary", "btn:accent", "btn:success", "btn:danger", "btn:danger-outline", "btn:danger-ghost",
-    "btn:ghost", "btn:outline", "inputs:combo,line,plain,spin,text", "checks:check,radio", "tabwidget_pane",
+    "btn:ghost", "btn:outline", "inputs_full:combo,line,plain,spin,text", "checks:check,radio", "tabwidget_pane",
     "tabbar:normal", "groupbox", "lists", "tables_studio", "tables_with_tree", "progress", "compare_ab",
     "filter_pills", "menus", "scrollbars", "splitter", "statusbar", "tooltip",
 )
@@ -379,6 +384,8 @@ def _build_scope_cached(scope_key: str, norm_theme: str, eff_preset: str, eff_de
         return _join_sections(_SIDEBAR_SECTIONS, norm_theme, eff_preset, eff_density)
     if scope_key == "popup:menu":
         return _join_sections(_POPUP_MENU_SECTIONS, norm_theme, eff_preset, eff_density)
+    if scope_key == "popup:combo":
+        return _join_sections(_POPUP_COMBO_SECTIONS, norm_theme, eff_preset, eff_density)
     if scope_key == "popup:dialog":
         return _join_sections(_POPUP_DIALOG_SECTIONS, norm_theme, eff_preset, eff_density)
     if scope_key == "statusbar":
