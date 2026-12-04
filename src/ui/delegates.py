@@ -118,8 +118,7 @@ class SlimScrollBar(QScrollBar):
             self.setFixedHeight(self._GUTTER)
 
         self.setMouseTracking(True)
-        # Keep QSS from painting default chrome over our custom pill
-        self.setStyleSheet("QScrollBar { background: transparent; border: none; margin: 0px; }")
+        self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
 
         self._anim = QVariantAnimation(self)
         self._anim.setDuration(120)
