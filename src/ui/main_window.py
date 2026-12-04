@@ -44,6 +44,7 @@ from src.ui.delegates import sync_widget_craft_theme
 from src.ui.icons import get_brand_pixmap, get_icon, prewarm_common_icons
 from src.ui.proxy_style import (
     apply_scoped_view_stylesheet,
+    build_qpalette,
     sync_app_palette_and_popups,
     sync_app_style_theme,
 )
@@ -52,6 +53,7 @@ from src.ui.theme import (
     build_statusbar_stylesheet,
     build_view_stylesheet,
     get_palette,
+    get_ui_font,
     set_active_appearance,
 )
 from src.ui.theme_transition import ThemeTransitionController
@@ -63,7 +65,7 @@ from src.ui.win32_style import (
     sync_win32_theme,
 )
 
-_FALLBACK_VERSION = "2.4.0"
+_FALLBACK_VERSION = "2.4.1"
 _DB_FILE_EXTENSIONS = {".db", ".sqlite", ".sqlite3"}
 
 
@@ -144,6 +146,9 @@ class MainWindow(QMainWindow):
         self._nav_by_index: dict[int, QPushButton] = {}
         self._nav_badges: dict[int, QLabel] = {}
 
+        ui_f = get_ui_font(9.5)
+        ui_f.setPixelSize(13)
+        self.setFont(ui_f)
         self.setWindowTitle(f"{APP_NAME} {APP_VERSION}")
         self.setMinimumSize(960, 620)
         self.setAcceptDrops(True)
@@ -728,11 +733,12 @@ class MainWindow(QMainWindow):
                 exclude_widget=self if exclude_self_dwm else None,
             )
 
+            self._central.setPalette(build_qpalette(norm, preset=preset))
             self._sidebar.setStyleSheet(
                 build_sidebar_stylesheet(norm, preset=preset, density=density)
             )
             sb = self.statusBar()
-            if sb is not None:
+            if sb is not None and sb.isVisible():
                 sb.setStyleSheet(
                     build_statusbar_stylesheet(norm, preset=preset, density=density)
                 )
@@ -810,6 +816,7 @@ class MainWindow(QMainWindow):
             dwm_blend_fn=_blend_dwm,
             on_finished=_finish_dwm,
             force_animate=bool(getattr(self, "_force_theme_animate", False)),
+            veil_color=p["bg_window"],
         )
 
     def _show_toast(self, message: str, level: str) -> None:
