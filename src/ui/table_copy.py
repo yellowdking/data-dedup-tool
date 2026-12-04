@@ -478,7 +478,9 @@ class TableCopyHelper(QObject):
     def _invalidate_all_codes_cache(self, *_args: Any) -> None:
         self._all_codes_count_cache = None
 
-    def _on_model_mutated(self, *_args: Any) -> None:
+    def _on_model_mutated(self, *args: Any) -> None:
+        if len(args) == 3 and args[2] and Qt.ItemDataRole.DisplayRole not in args[2]:
+            return  # style-only dataChanged (theme switch): codes and labels are unchanged
         self._all_codes_count_cache = None
         self.update_split_buttons()
 
