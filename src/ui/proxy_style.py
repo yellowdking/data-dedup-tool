@@ -6,39 +6,22 @@ import weakref
 from functools import lru_cache
 from typing import Optional
 
-from PySide6.QtCore import QEvent, QObject, QPointF, QRectF, Qt
+from PySide6.QtCore import QEvent, QObject, QPointF, QRect, QRectF, QSize, Qt
 from PySide6.QtGui import QBrush, QColor, QPainter, QPainterPath, QPalette, QPen
 from PySide6.QtWidgets import (
-    QAbstractItemView,
-    QAbstractSpinBox,
-    QApplication,
-    QComboBox,
-    QDialog,
-    QFrame,
-    QGroupBox,
-    QMenu,
-    QProxyStyle,
-    QSplitterHandle,
-    QStackedWidget,
-    QStyle,
-    QStyleFactory,
-    QStyleOption,
-    QStyleOptionComboBox,
-    QStyleOptionHeader,
-    QStyleOptionSpinBox,
-    QTabWidget,
-    QToolTip,
-    QWidget,
+    QAbstractItemView, QAbstractSpinBox, QApplication, QComboBox, QDialog, QFrame, QGroupBox,
+    QMenu, QProxyStyle, QSplitterHandle, QStackedWidget, QStyle, QStyleFactory, QStyleOption,
+    QStyleOptionComboBox, QStyleOptionComplex, QStyleOptionHeader, QStyleOptionSpinBox,
+    QTabWidget, QToolTip, QWidget,
 )
 
 import src.ui.theme as _theme_mod
 from src.ui.icons import paint_icon
-from src.ui.theme import (
-    build_stylesheet,
-    get_active_density,
-    get_active_preset,
-    get_palette,
+from src.ui.native_style import (
+    bump_appearance_epoch, draw_native_complex_control, draw_native_control, draw_native_primitive,
+    native_pixel_metric, native_size_from_contents, native_sub_control_rect, polish_native_widget,
 )
+from src.ui.theme import build_stylesheet, get_active_density, get_active_preset, get_palette
 
 try:
     from src.ui.theme import build_popup_stylesheet, build_tabbar_stylesheet
@@ -126,12 +109,7 @@ def _control_box_rect(r, inset: float) -> QRectF:
     side = min(16.0, float(min(r.width(), r.height())))
     if side < 8.0:
         side = 14.0
-    return QRectF(
-        r.x() + (r.width() - side) * 0.5,
-        r.y() + (r.height() - side) * 0.5,
-        side,
-        side,
-    ).adjusted(inset, inset, -inset, -inset)
+    return QRectF(r.x() + (r.width() - side) * 0.5, r.y() + (r.height() - side) * 0.5, side, side).adjusted(inset, inset, -inset, -inset)
 
 
 class AppProxyStyle(QProxyStyle):
@@ -147,6 +125,12 @@ class AppProxyStyle(QProxyStyle):
 
     def set_theme(self, theme: str) -> None:
         self._theme = "dark" if theme == "dark" else "light"
+        bump_appearance_epoch()
+
+    def polish(self, arg) -> None:  # type: ignore[override]
+        super().polish(arg)
+        if isinstance(arg, QWidget):
+            polish_native_widget(arg, self._theme)
 
     def _palette(self) -> dict[str, str]:
         return get_palette(self._theme)
@@ -256,21 +240,12 @@ class AppProxyStyle(QProxyStyle):
         painter.restore()
 
     def _draw_chevron(
-        self,
-        icon_name: str,
-        rect: QRectF,
-        painter: QPainter,
-        color: QColor,
-        max_side: float = 12.0,
-        min_side: float = 8.0,
-        stroke_width: float = 1.6,
+        self, icon_name: str, rect: QRectF, painter: QPainter, color: QColor,
+        max_side: float = 12.0, min_side: float = 8.0, stroke_width: float = 1.6,
     ) -> None:
         avail = min(rect.width(), rect.height())
         side = min(max_side, max(min_side, avail)) if avail >= min_side else max(4.0, avail)
-        target = QRectF(
-            rect.center().x() - side * 0.5, rect.center().y() - side * 0.5, side, side
-        )
-        paint_icon(painter, icon_name, target, color, stroke_width=stroke_width)
+        paint_icon(painter, icon_name, QRectF(rect.center().x() - side * 0.5, rect.center().y() - side * 0.5, side, side), color, stroke_width=stroke_width)
 
     def _draw_combobox_arrow_bg(
         self, option: QStyleOption, painter: QPainter, widget: QComboBox
@@ -463,6 +438,9 @@ class AppProxyStyle(QProxyStyle):
                 self._draw_chevron(icon_name, QRectF(option.rect), painter, col, max_side=12.0, stroke_width=1.6)
             return
 
+        if draw_native_primitive(self, element, option, painter, widget, self._theme):
+            return
+
         super().drawPrimitive(element, option, painter, widget)
 
     def drawControl(
@@ -490,13 +468,34 @@ class AppProxyStyle(QProxyStyle):
                 painter.drawLine(QPointF(x0, y), QPointF(max(x0, r.right() - 4.0), y))
             painter.restore()
             return
+        if draw_native_control(self, element, option, painter, widget, self._theme):
+            return
         super().drawControl(element, option, painter, widget)
 
+    def drawComplexControl(
+        self, control: QStyle.ComplexControl, option: QStyleOptionComplex,
+        painter: QPainter, widget: Optional[QWidget] = None,
+    ) -> None:
+        if draw_native_complex_control(self, control, option, painter, widget, self._theme):
+            return
+        super().drawComplexControl(control, option, painter, widget)
+
+    def sizeFromContents(
+        self, ct: QStyle.ContentsType, option: QStyleOption,
+        contentsSize: QSize, widget: Optional[QWidget] = None,
+    ) -> QSize:
+        res = native_size_from_contents(self, ct, option, contentsSize, widget, self._theme)
+        return res if res is not None else super().sizeFromContents(ct, option, contentsSize, widget)
+
+    def subControlRect(
+        self, cc: QStyle.ComplexControl, option: QStyleOptionComplex,
+        sc: QStyle.SubControl, widget: Optional[QWidget] = None,
+    ) -> QRect:
+        res = native_sub_control_rect(self, cc, option, sc, widget)
+        return res if res is not None else super().subControlRect(cc, option, sc, widget)
+
     def pixelMetric(
-        self,
-        metric: QStyle.PixelMetric,
-        option: Optional[QStyleOption] = None,
-        widget: Optional[QWidget] = None,
+        self, metric: QStyle.PixelMetric, option: Optional[QStyleOption] = None, widget: Optional[QWidget] = None,
     ) -> int:
         if metric in _PM_IND_SET:
             return 16
@@ -504,14 +503,12 @@ class AppProxyStyle(QProxyStyle):
             return 14
         if metric in _PM_FOCUS_SET:
             return 0
-        return super().pixelMetric(metric, option, widget)
+        res = native_pixel_metric(metric, option, widget)
+        return res if res is not None else super().pixelMetric(metric, option, widget)
 
     def styleHint(
-        self,
-        hint: QStyle.StyleHint,
-        option: Optional[QStyleOption] = None,
-        widget: Optional[QWidget] = None,
-        returnData=None,
+        self, hint: QStyle.StyleHint, option: Optional[QStyleOption] = None,
+        widget: Optional[QWidget] = None, returnData=None,
     ) -> int:
         if hint in _SH_ZERO_SET:
             return 0
@@ -542,21 +539,11 @@ def sync_app_style_theme(theme: str) -> None:
 
 
 def _normalize_appearance_args(
-    theme: str = "light",
-    preset: Optional[str] = None,
-    density: Optional[str] = None,
+    theme: str = "light", preset: Optional[str] = None, density: Optional[str] = None,
 ) -> tuple[str, str, str]:
     norm = "dark" if theme == "dark" else "light"
-    eff_preset = (
-        get_active_preset()
-        if preset is None
-        else ("fluent" if str(preset).strip().lower() == "fluent" else "linear")
-    )
-    eff_density = (
-        get_active_density()
-        if density is None
-        else ("compact" if str(density).strip().lower() == "compact" else "comfortable")
-    )
+    eff_preset = get_active_preset() if preset is None else ("fluent" if str(preset).strip().lower() == "fluent" else "linear")
+    eff_density = get_active_density() if density is None else ("compact" if str(density).strip().lower() == "compact" else "comfortable")
     return norm, eff_preset, eff_density
 
 
@@ -689,11 +676,7 @@ class ThemePopupStyler(QObject):
 
 
 def install_theme_popup_styler(
-    app: QApplication,
-    theme: str = "light",
-    *,
-    preset: Optional[str] = None,
-    density: Optional[str] = None,
+    app: QApplication, theme: str = "light", *, preset: Optional[str] = None, density: Optional[str] = None,
 ) -> ThemePopupStyler:
     """Install (or update) the singleton ``ThemePopupStyler`` on ``app``."""
     existing = getattr(app, _POPUP_STYLER_ATTR, None)
@@ -715,12 +698,10 @@ def get_theme_popup_styler(app: Optional[QApplication] = None) -> Optional[Theme
 
 
 def sync_app_palette_and_popups(
-    app: Optional[QApplication],
-    theme: str,
-    preset: Optional[str] = None,
-    density: Optional[str] = None,
+    app: Optional[QApplication], theme: str, preset: Optional[str] = None, density: Optional[str] = None,
 ) -> Optional[ThemePopupStyler]:
     """Sync application/tooltip ``QPalette`` and lazy ``ThemePopupStyler``."""
+    bump_appearance_epoch()
     target = app if isinstance(app, QApplication) else QApplication.instance()
     if not isinstance(target, QApplication):
         return None
@@ -775,16 +756,9 @@ def _is_inside_card_frame(child: QWidget, root: QWidget) -> bool:
 def _is_split_stack(stack: QStackedWidget) -> bool:
     cur = stack.currentIndex()
     for i in range(stack.count()):
-        if i == cur:
+        if i == cur or (page := stack.widget(i)) is None:
             continue
-        page = stack.widget(i)
-        if page is None:
-            continue
-        if (
-            isinstance(page, QTabWidget)
-            or page.findChild(QTabWidget) is not None
-            or len(page.findChildren(QWidget)) >= 25
-        ):
+        if isinstance(page, QTabWidget) or page.findChild(QTabWidget) is not None or len(page.findChildren(QWidget)) >= 25:
             return True
     return False
 
@@ -796,18 +770,14 @@ def _has_split_container(widget: QWidget) -> bool:
         if not _is_inside_card_frame(tw, widget):
             return True
     for sw in widget.findChildren(QStackedWidget):
-        if sw.objectName() == "qt_tabwidget_stackedwidget" or isinstance(
-            sw.parentWidget(), QTabWidget
-        ):
+        if sw.objectName() == "qt_tabwidget_stackedwidget" or isinstance(sw.parentWidget(), QTabWidget):
             continue
         if not _is_inside_card_frame(sw, widget) and _is_split_stack(sw):
             return True
     return False
 
 
-def _set_pending_qss(
-    widget: QWidget, qss: Optional[str], appearance_key: object
-) -> None:
+def _set_pending_qss(widget: QWidget, qss: Optional[str], appearance_key: object) -> None:
     setattr(widget, _SCOPED_PENDING_QSS_ATTR, qss)
     setattr(widget, _SCOPED_PENDING_KEY_ATTR, appearance_key)
 
@@ -817,16 +787,12 @@ class _DeferredShowFilter(QObject):
 
     def eventFilter(self, watched: QObject, event: QEvent) -> bool:
         try:
-            etype = event.type()
-            if etype == _EV_SHOW or etype == _EV_SHOW_TO_PARENT:
-                if isinstance(watched, QWidget) and not watched.isHidden():
-                    pending_qss = getattr(watched, _SCOPED_PENDING_QSS_ATTR, None)
-                    if pending_qss is not None:
-                        pending_key = getattr(watched, _SCOPED_PENDING_KEY_ATTR, None)
-                        _set_pending_qss(watched, None, None)
-                        _apply_scoped_recursive(
-                            watched, pending_qss, pending_key, allow_defer=False
-                        )
+            if event.type() in (_EV_SHOW, _EV_SHOW_TO_PARENT) and isinstance(watched, QWidget) and not watched.isHidden():
+                pending_qss = getattr(watched, _SCOPED_PENDING_QSS_ATTR, None)
+                if pending_qss is not None:
+                    pending_key = getattr(watched, _SCOPED_PENDING_KEY_ATTR, None)
+                    _set_pending_qss(watched, None, None)
+                    _apply_scoped_recursive(watched, pending_qss, pending_key, allow_defer=False)
         except RuntimeError:
             return False
         return False
