@@ -1,4 +1,4 @@
-"""Minimalist 120ms OutQuad single-snapshot QPixmap opacity dissolve controller."""
+"""Minimalist 88ms OutQuad single-snapshot QPixmap opacity dissolve controller."""
 
 from __future__ import annotations
 
@@ -8,11 +8,11 @@ import weakref
 from typing import Callable, Optional
 
 from PySide6.QtCore import QElapsedTimer, QObject, QPoint, QRect, Qt, QTimer
-from PySide6.QtGui import QGuiApplication, QImage, QPainter, QPaintEvent, QPixmap, QResizeEvent
+from PySide6.QtGui import QColor, QGuiApplication, QImage, QPainter, QPaintEvent, QPixmap, QResizeEvent
 from PySide6.QtWidgets import QWidget
 
-_DISSOLVE_DURATION_MS: int = 120
-_TICK_INTERVAL_MS: int = 8
+_DISSOLVE_DURATION_MS: int = 88
+_TICK_INTERVAL_MS: int = 16
 
 
 def _animations_enabled() -> bool:
@@ -64,6 +64,8 @@ class _DissolveOverlay(QWidget):
         self._old_pm: QPixmap = QPixmap()
         self._under_pm: QPixmap = QPixmap()
         self._win_ref: Optional[weakref.ref[QWidget]] = weakref.ref(window) if window is not None else None
+        self._veil_color: Optional[QColor] = None
+        self._veil_alpha: float = 0.0
         self._opacity: float = 1.0
         self._progress: float = 0.0
 
@@ -77,10 +79,21 @@ class _DissolveOverlay(QWidget):
 
     def set_snapshot(self, old_pm: QPixmap) -> None:
         self._old_pm = old_pm
+        self._veil_color = None
+        self._veil_alpha = 0.0
         self._opacity, self._progress = 1.0, 0.0
         self._clear_under()
 
+    def set_veil(self, color: Optional[QColor], alpha: float) -> None:
+        self._veil_color = color
+        self._veil_alpha = max(0.0, min(1.0, float(alpha)))
+        self._opacity = 1.0
+        self._progress = self._veil_alpha
+        self._clear_under()
+
     def set_opacity(self, opacity: float, *, progress: Optional[float] = None) -> None:
+        self._veil_alpha = 0.0
+        self._veil_color = None
         clamped = max(0.0, min(1.0, float(opacity)))
         self._opacity = clamped
         self._progress = max(0.0, min(1.0, float(progress))) if progress is not None else (1.0 - clamped)
@@ -97,6 +110,15 @@ class _DissolveOverlay(QWidget):
         if not self._under_pm.isNull() and self._under_pm.deviceIndependentSize().toSize() != self.size():
             self._clear_under()
         cm = QPainter.CompositionMode
+        if self._veil_alpha > 0.0 and self._veil_color is not None and not self._old_pm.isNull():
+            painter = QPainter(self)
+            painter.setOpacity(1.0)
+            painter.drawPixmap(0, 0, self._old_pm)
+            veil = QColor(self._veil_color)
+            veil.setAlphaF(self._veil_alpha)
+            painter.setCompositionMode(cm.CompositionMode_SourceOver)
+            painter.fillRect(self.rect(), veil)
+            return
         if self._old_pm.isNull() or self._opacity <= 0.0:
             if self.testAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent) and not self._under_pm.isNull():
                 painter = QPainter(self)
@@ -131,17 +153,18 @@ ThemeTransitionOverlay = _DissolveOverlay
 
 
 class ThemeTransitionController(QObject):
-    """Coordinates offscreen bypass, single-snapshot capture, and 120ms OutQuad dissolve."""
+    """Coordinates offscreen bypass, single-snapshot capture, and 88ms OutQuad dissolve."""
 
     def __init__(self, parent: Optional[QObject] = None) -> None:
         super().__init__(parent)
         self._generation: int = 0
         self._running: bool = False
-        self._f1_presented: bool = False
+        self._u_start: float = 0.0
         self._duration_ms: int = _DISSOLVE_DURATION_MS
         self._elapsed: QElapsedTimer = QElapsedTimer()
         self._timer: Optional[QTimer] = None
         self._overlay: Optional[_DissolveOverlay] = None
+        self._win_ref: Optional[weakref.ref[QWidget]] = None
         self._dwm_blend_fn: Optional[Callable[[float], None]] = None
         self._on_finished: Optional[Callable[[], None]] = None
 
@@ -151,7 +174,8 @@ class ThemeTransitionController(QObject):
 
     def _cleanup(self) -> None:
         self._running = False
-        self._f1_presented = False
+        self._u_start = 0.0
+        self._win_ref = None
         timer = self._timer
         self._timer = None
         if timer is not None:
@@ -201,12 +225,25 @@ class ThemeTransitionController(QObject):
         """Complete the active dissolve at ``t = 1.0`` and fire ``on_finished``."""
         if not self._running:
             return
-        if self._overlay is not None:
-            self._overlay.set_opacity(0.0, progress=1.0)
-        self._blend_dwm(1.0)
+        ov = self._overlay
+        need_win_repaint = True
+        if ov is not None:
+            ov.set_opacity(0.0, progress=1.0)
+            if ov.isVisible() and not ov._under_pm.isNull():
+                ov.repaint()
+                need_win_repaint = False
+        win = self._win_ref() if self._win_ref is not None else None
+        dwm_fn = self._dwm_blend_fn
         cb = self._on_finished
         self._generation += 1
         self._cleanup()
+        if need_win_repaint and win is not None and win.isVisible():
+            win.repaint()
+        if dwm_fn is not None:
+            try:
+                dwm_fn(1.0)
+            except Exception:
+                pass
         if cb is not None:
             cb()
 
@@ -217,18 +254,13 @@ class ThemeTransitionController(QObject):
     def _on_tick(self, gen: int) -> None:
         if gen != self._generation or not self._running:
             return
-        if not self._f1_presented:
-            self._apply_progress(0.14, do_repaint=True)
-            if gen != self._generation or not self._running:
-                return
-            self._f1_presented = True
-            self._elapsed.restart()
-            return
-        rem_ms = max(1.0, float(self._duration_ms) * 0.86)
-        u = min(1.0, 0.14 + 0.86 * (float(self._elapsed.elapsed()) / rem_ms))
-        self._apply_progress(u)
+        u0 = self._u_start
+        rem_ms = max(1.0, float(self._duration_ms) * max(0.1, 1.0 - u0))
+        u = min(1.0, u0 + (1.0 - u0) * (float(self._elapsed.elapsed()) / rem_ms))
         if u >= 1.0:
             self.finish()
+            return
+        self._apply_progress(u, do_repaint=True)
 
     def run_transition(
         self,
@@ -241,6 +273,7 @@ class ThemeTransitionController(QObject):
         dwm_blend_fn: Optional[Callable[[float], None]] = None,
         on_finished: Optional[Callable[[], None]] = None,
         force_animate: bool = False,
+        veil_color: Optional[str] = None,
     ) -> bool:
         """Apply theme via ``apply_fn`` and dissolve a single old snapshot over live widgets."""
         del anchor  # Preserved in signature for caller compatibility.
@@ -252,6 +285,8 @@ class ThemeTransitionController(QObject):
 
         def _sync_apply() -> bool:
             apply_fn()
+            if window.isVisible() and platform != "offscreen":
+                window.repaint()
             if dwm_blend_fn is not None:
                 dwm_blend_fn(1.0)
             if on_finished is not None:
@@ -283,6 +318,31 @@ class ThemeTransitionController(QObject):
         if old_pm.isNull():
             return _sync_apply()
 
+        eff_duration = (
+            _DISSOLVE_DURATION_MS if duration_ms is None else max(1, int(duration_ms))
+        )
+        is_live_win = platform != "offscreen" and not force_animate
+        overlay = _DissolveOverlay(target_widget, window=window)
+        overlay.setGeometry(target_widget.rect())
+        overlay.set_snapshot(old_pm)
+        overlay.show()
+        overlay.raise_()
+
+        gen = self._generation
+        self._running = True
+        self._duration_ms = eff_duration
+        self._overlay = overlay
+        self._win_ref = weakref.ref(window)
+        self._dwm_blend_fn = dwm_blend_fn
+        self._on_finished = on_finished
+
+        if is_live_win and veil_color:
+            qc = QColor(veil_color)
+            if qc.isValid():
+                overlay.set_veil(qc, 0.20)
+                overlay.repaint()
+                self._blend_dwm(0.20)
+
         was_enabled = window.updatesEnabled()
         if was_enabled:
             window.setUpdatesEnabled(False)
@@ -291,30 +351,19 @@ class ThemeTransitionController(QObject):
         finally:
             if was_enabled:
                 window.setUpdatesEnabled(True)
-
-        eff_duration = (
-            _DISSOLVE_DURATION_MS if duration_ms is None else max(1, int(duration_ms))
-        )
-        overlay = _DissolveOverlay(target_widget, window=window)
-        overlay.setGeometry(target_widget.rect())
-        overlay.set_snapshot(old_pm)
-        overlay.show()
         overlay.raise_()
-        overlay.set_opacity(1.0, progress=0.0)
 
-        gen = self._generation
-        self._running = True
-        self._f1_presented = False
-        self._duration_ms = eff_duration
-        self._overlay = overlay
-        self._dwm_blend_fn = dwm_blend_fn
-        self._on_finished = on_finished
-
-        if dwm_blend_fn is not None:
-            try:
-                dwm_blend_fn(0.0)
-            except Exception:
-                pass
+        if is_live_win:
+            u0 = 0.28
+            eased0 = 1.0 - (1.0 - u0) ** 2
+            overlay.set_opacity(1.0 - eased0, progress=eased0)
+            window.repaint()
+            self._blend_dwm(eased0)
+            self._u_start = u0
+        else:
+            overlay.set_opacity(1.0, progress=0.0)
+            self._blend_dwm(0.0)
+            self._u_start = 0.0
 
         self._elapsed.restart()
         timer = QTimer(self)

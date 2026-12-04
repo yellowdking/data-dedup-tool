@@ -34,11 +34,7 @@ from src.core.config import APP_NAME, ConfigManager
 from src.ui.app_context import AppContext
 from src.ui.icon_gen import ensure_app_icon
 from src.ui.main_window import MainWindow
-from src.ui.proxy_style import (
-    install_app_style,
-    sync_app_palette_and_popups,
-    sync_app_style_theme,
-)
+from src.ui.proxy_style import install_app_style, sync_app_palette_and_popups, sync_app_style_theme
 from src.ui.theme import get_ui_font, set_active_appearance
 from src.ui.widgets import ScrollableDetailDialog
 from src.ui.win32_style import install_win32_window_styler, sync_win32_theme
@@ -57,17 +53,13 @@ class _CrashDialogBridge(QObject):
 
     def __init__(self, parent: Optional[QObject] = None) -> None:
         super().__init__(parent)
-        self.show_requested.connect(
-            self._display_dialog, Qt.ConnectionType.QueuedConnection
-        )
+        self.show_requested.connect(self._display_dialog, Qt.ConnectionType.QueuedConnection)
 
     def _display_dialog(self, summary: str, detail: str) -> None:
         _show_crash_dialog_on_main_thread(summary, detail)
 
 
-def _safe_stderr_write(text: str) -> None:
-    """Write safely to sys.stderr even in windowed PyInstaller builds where stderr is None."""
-    stream = sys.stderr
+def _safe_stream_write(stream: Optional[IO[str]], text: str) -> None:
     if stream is None:
         return
     try:
@@ -75,43 +67,39 @@ def _safe_stderr_write(text: str) -> None:
         stream.flush()
     except Exception:
         pass
+
+
+def _safe_stderr_write(text: str) -> None:
+    """Write safely to sys.stderr even in windowed PyInstaller builds where stderr is None."""
+    _safe_stream_write(sys.stderr, text)
 
 
 def _safe_stdout_write(text: str) -> None:
     """Write safely to sys.stdout even in windowed PyInstaller builds where stdout is None."""
-    stream = sys.stdout
-    if stream is None:
-        return
-    try:
-        stream.write(text)
-        stream.flush()
-    except Exception:
-        pass
+    _safe_stream_write(sys.stdout, text)
+
+
+def _close_handle(handle: Optional[IO[str]]) -> None:
+    if handle is not None and not handle.closed:
+        try:
+            handle.close()
+        except Exception:
+            pass
 
 
 def _configure_crash_logging(data_dir: Optional[Path]) -> Optional[Path]:
     """Configure <data_dir>/logs/crash.log and enable Python faulthandler safely."""
     global _CRASH_LOG_PATH, _FAULT_LOG_HANDLE
-
-    if data_dir is not None:
-        log_dir = Path(data_dir) / "logs"
-    else:
-        log_dir = Path(tempfile.gettempdir()) / "DataDedupTool" / "logs"
-
+    log_dir = (Path(data_dir) / "logs") if data_dir is not None else (Path(tempfile.gettempdir()) / "DataDedupTool" / "logs")
     try:
         log_dir.mkdir(parents=True, exist_ok=True)
         crash_log = log_dir / "crash.log"
         _CRASH_LOG_PATH = crash_log
-
         old_handle = _FAULT_LOG_HANDLE
         fh = open(crash_log, "a", encoding="utf-8", buffering=1)
         faulthandler.enable(file=fh, all_threads=True)
         _FAULT_LOG_HANDLE = fh
-        if old_handle is not None and not old_handle.closed:
-            try:
-                old_handle.close()
-            except Exception:
-                pass
+        _close_handle(old_handle)
         return crash_log
     except Exception:
         return _CRASH_LOG_PATH
@@ -123,27 +111,20 @@ def _close_fault_log_handle() -> None:
         faulthandler.disable()
     except Exception:
         pass
-    if _FAULT_LOG_HANDLE is not None and not _FAULT_LOG_HANDLE.closed:
-        try:
-            _FAULT_LOG_HANDLE.close()
-        except Exception:
-            pass
+    _close_handle(_FAULT_LOG_HANDLE)
     _FAULT_LOG_HANDLE = None
 
 
 def _append_crash_log(detail: str, source: str = "main") -> Optional[Path]:
     """Append a timestamped traceback entry to crash.log."""
-    target = _CRASH_LOG_PATH
-    if target is None:
-        target = _configure_crash_logging(None)
+    target = _CRASH_LOG_PATH or _configure_crash_logging(None)
     if target is None:
         return None
     try:
         target.parent.mkdir(parents=True, exist_ok=True)
         ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        entry = f"\n=== [{ts}] Unhandled exception ({source}) ===\n{detail.rstrip()}\n"
         with open(target, "a", encoding="utf-8") as fh:
-            fh.write(entry)
+            fh.write(f"\n=== [{ts}] Unhandled exception ({source}) ===\n{detail.rstrip()}\n")
         return target
     except Exception:
         return None
@@ -151,18 +132,11 @@ def _append_crash_log(detail: str, source: str = "main") -> Optional[Path]:
 
 def _show_crash_dialog_on_main_thread(summary: str, detail: str) -> None:
     global _SHOWING_CRASH_DIALOG
-    if _SMOKE_TEST_MODE or _SHOWING_CRASH_DIALOG:
-        return
-    if QApplication.instance() is None:
+    if _SMOKE_TEST_MODE or _SHOWING_CRASH_DIALOG or QApplication.instance() is None:
         return
     _SHOWING_CRASH_DIALOG = True
     try:
-        dlg = ScrollableDetailDialog(
-            title=f"{APP_NAME} - 发生未预期错误",
-            summary=summary,
-            detail_text=detail,
-        )
-        dlg.exec()
+        ScrollableDetailDialog(title=f"{APP_NAME} - 发生未预期错误", summary=summary, detail_text=detail).exec()
     except Exception:
         pass
     finally:
@@ -170,33 +144,21 @@ def _show_crash_dialog_on_main_thread(summary: str, detail: str) -> None:
 
 
 def _handle_uncaught_exception(
-    exc_type: type[BaseException],
-    exc_value: BaseException,
-    exc_tb,
-    *,
-    source: str = "main",
+    exc_type: type[BaseException], exc_value: BaseException, exc_tb, *, source: str = "main"
 ) -> None:
     if issubclass(exc_type, KeyboardInterrupt):
         sys.__excepthook__(exc_type, exc_value, exc_tb)
         return
-
     detail = "".join(traceback.format_exception(exc_type, exc_value, exc_tb))
     log_path = _append_crash_log(detail, source=source)
     _safe_stderr_write(detail + "\n")
-
     if _SMOKE_TEST_MODE:
         return
-
     summary = f"程序遇到异常：{exc_value}"
-    if log_path is not None:
-        detail_display = f"崩溃日志已写入：{log_path}\n\n{detail}"
-    else:
-        detail_display = detail
-
+    detail_display = f"崩溃日志已写入：{log_path}\n\n{detail}" if log_path is not None else detail
     app = QApplication.instance()
     if app is None:
         return
-
     try:
         if QThread.currentThread() == app.thread():
             _show_crash_dialog_on_main_thread(summary, detail_display)
@@ -214,12 +176,7 @@ def _install_exception_hooks() -> None:
 
     def _thread_hook(args: threading.ExceptHookArgs) -> None:
         thread_name = args.thread.name if args.thread is not None else "unknown-thread"
-        _handle_uncaught_exception(
-            args.exc_type,
-            args.exc_value,
-            args.exc_traceback,
-            source=f"thread:{thread_name}",
-        )
+        _handle_uncaught_exception(args.exc_type, args.exc_value, args.exc_traceback, source=f"thread:{thread_name}")
 
     sys.excepthook = _sys_hook
     threading.excepthook = _thread_hook
@@ -230,32 +187,23 @@ def _attach_qt_crash_bridge(app: QApplication) -> None:
     _CRASH_BRIDGE = _CrashDialogBridge(app)
 
 
-def parse_args(
-    argv: Optional[list[str]] = None,
-) -> tuple[argparse.Namespace, list[str]]:
+def parse_args(argv: Optional[list[str]] = None) -> tuple[argparse.Namespace, list[str]]:
     """Parse known application CLI options while forwarding remaining args to Qt."""
     parser = argparse.ArgumentParser(prog="data-dedup-tool", add_help=True)
     parser.add_argument("--db", type=str, default="", help="指定启动时打开的数据库文件路径")
     parser.add_argument("--data-dir", type=str, default="", help="指定用户配置与数据目录")
     parser.add_argument("--theme", choices=["light", "dark"], default="", help="覆盖启动主题")
-    parser.add_argument(
-        "--smoke-test",
-        action="store_true",
-        help="执行启动与核心依赖自检（sqlite3 / openpyxl / docx / 图标 / 主窗口）后退出",
-    )
+    parser.add_argument("--smoke-test", action="store_true", help="执行启动与核心依赖自检（sqlite3 / openpyxl / docx / 图标 / 主窗口）后退出")
     return parser.parse_known_args(argv)
 
 
 def _acquire_single_instance_lock(data_dir: Path) -> Optional[QLockFile]:
     """Acquire a per-data_dir QLockFile without requiring QtNetwork."""
     data_dir.mkdir(parents=True, exist_ok=True)
-    lock_path = data_dir / ".app.lock"
-    lock = QLockFile(str(lock_path))
+    lock = QLockFile(str(data_dir / ".app.lock"))
     # Rely on PID liveness check so dead crashes recover while long-running instances stay locked
     lock.setStaleLockTime(0)
-    if lock.tryLock(100):
-        return lock
-    return None
+    return lock if lock.tryLock(100) else None
 
 
 def _sync_global_craft_theme(theme: str) -> None:
@@ -268,53 +216,38 @@ def _sync_global_craft_theme(theme: str) -> None:
     sync_win32_theme(norm)
 
 
-def _configure_app_craft(
-    app: QApplication,
-    theme: str = "light",
-    *,
-    preset: Optional[str] = None,
-    density: Optional[str] = None,
-) -> None:
+def _configure_app_craft(app: QApplication, theme: str = "light", *, preset: Optional[str] = None, density: Optional[str] = None) -> None:
     """Install Fusion proxy style, refined font, native QPalette, popup & DWM stylers."""
     norm = "dark" if theme == "dark" else "light"
     install_app_style(app, theme=norm)
-    app.setFont(get_ui_font(9.5))
+    ui_font = get_ui_font(9.5)
+    ui_font.setPixelSize(13)
+    app.setFont(ui_font)
     sync_app_palette_and_popups(app, norm, preset=preset, density=density)
     install_win32_window_styler(app, theme=norm)
 
 
-def _run_smoke_test(
-    app: QApplication,
-    data_dir_arg: str = "",
-    db_arg: str = "",
-    theme_arg: str = "",
-) -> int:
+def _run_smoke_test(app: QApplication, data_dir_arg: str = "", db_arg: str = "", theme_arg: str = "") -> int:
     """Verify bundled runtime dependencies, resources, and clean MainWindow lifecycle."""
     temp_ctx: Optional[tempfile.TemporaryDirectory[str]] = None
     window: Optional[MainWindow] = None
     ctx: Optional[AppContext] = None
     try:
-        # 1. Verify sqlite3
         conn = sqlite3.connect(":memory:")
         try:
             sqlite_ver = conn.execute("SELECT sqlite_version()").fetchone()[0]
         finally:
             conn.close()
 
-        # 2. Verify openpyxl workbook creation & serialization
         import openpyxl
-
         wb = openpyxl.Workbook()
-        ws = wb.active
-        ws["A1"] = "smoke-test"
+        wb.active["A1"] = "smoke-test"
         xlsx_buf = io.BytesIO()
         wb.save(xlsx_buf)
         if xlsx_buf.tell() <= 0:
             raise RuntimeError("openpyxl failed to serialize workbook")
 
-        # 3. Verify python-docx & bundled default.docx template loading
         import docx
-
         doc = docx.Document()
         doc.add_paragraph("smoke-test")
         docx_buf = io.BytesIO()
@@ -322,17 +255,16 @@ def _run_smoke_test(
         if docx_buf.tell() <= 0:
             raise RuntimeError("python-docx failed to serialize document")
 
-        # 4. Verify app.ico resource availability
         icon_path = ensure_app_icon(force=False)
         if not icon_path.is_file() or icon_path.stat().st_size <= 0:
             raise RuntimeError(f"Application icon missing or empty: {icon_path}")
 
         # 5. Boot ConfigManager + AppContext + MainWindow and shut down cleanly
-        if data_dir_arg:
-            resolved_dir = Path(data_dir_arg).resolve()
-        else:
-            temp_ctx = tempfile.TemporaryDirectory(prefix="data_dedup_smoke_")
-            resolved_dir = Path(temp_ctx.name)
+        resolved_dir = (
+            Path(data_dir_arg).resolve()
+            if data_dir_arg
+            else Path((temp_ctx := tempfile.TemporaryDirectory(prefix="data_dedup_smoke_")).name)
+        )
 
         _configure_crash_logging(resolved_dir)
         cfg_mgr = ConfigManager(data_dir=resolved_dir)
@@ -343,12 +275,7 @@ def _run_smoke_test(
         cfg_mgr.save()
 
         set_active_appearance(cfg_mgr.config.ui_preset, cfg_mgr.config.table_density)
-        _configure_app_craft(
-            app,
-            theme=cfg_mgr.config.theme,
-            preset=cfg_mgr.config.ui_preset,
-            density=cfg_mgr.config.table_density,
-        )
+        _configure_app_craft(app, theme=cfg_mgr.config.theme, preset=cfg_mgr.config.ui_preset, density=cfg_mgr.config.table_density)
 
         ctx = AppContext(config_manager=cfg_mgr)
         ctx.theme_changed.connect(_sync_global_craft_theme)
@@ -358,10 +285,7 @@ def _run_smoke_test(
         window.shutdown()
         app.processEvents()
 
-        _safe_stdout_write(
-            f"[SMOKE-TEST] OK (sqlite={sqlite_ver}, openpyxl={openpyxl.__version__}, "
-            f"docx={docx.__version__}, icon={icon_path.name})\n"
-        )
+        _safe_stdout_write(f"[SMOKE-TEST] OK (sqlite={sqlite_ver}, openpyxl={openpyxl.__version__}, docx={docx.__version__}, icon={icon_path.name})\n")
         return 0
     except Exception as exc:
         detail = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
@@ -369,22 +293,15 @@ def _run_smoke_test(
         _safe_stderr_write(f"[SMOKE-TEST] FAILED: {exc}\n{detail}\n")
         return 1
     finally:
-        if window is not None:
+        cleanups = [window.shutdown] if window is not None else ([ctx.close] if ctx is not None else [])
+        if temp_ctx is not None:
+            cleanups.append(temp_ctx.cleanup)
+        for fn in cleanups:
             try:
-                window.shutdown()
-            except Exception:
-                pass
-        elif ctx is not None:
-            try:
-                ctx.close()
+                fn()
             except Exception:
                 pass
         _close_fault_log_handle()
-        if temp_ctx is not None:
-            try:
-                temp_ctx.cleanup()
-            except Exception:
-                pass
 
 
 def main(argv: Optional[list[str]] = None) -> int:
@@ -402,9 +319,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     existing_app = QApplication.instance()
     if existing_app is None:
         # High-DPI policy for crisp Windows scaling (must be set before QApplication)
-        QApplication.setHighDpiScaleFactorRoundingPolicy(
-            Qt.HighDpiScaleFactorRoundingPolicy.PassThrough
-        )
+        QApplication.setHighDpiScaleFactorRoundingPolicy(Qt.HighDpiScaleFactorRoundingPolicy.PassThrough)
 
     prog_name = sys.argv[0] if sys.argv else "data-dedup-tool"
     qt_argv = [prog_name, *qt_args]
@@ -421,12 +336,7 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     if args.smoke_test:
         try:
-            return _run_smoke_test(
-                app,
-                data_dir_arg=args.data_dir,
-                db_arg=args.db,
-                theme_arg=args.theme,
-            )
+            return _run_smoke_test(app, data_dir_arg=args.data_dir, db_arg=args.db, theme_arg=args.theme)
         finally:
             _close_fault_log_handle()
 
@@ -435,12 +345,7 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     effective_theme = args.theme if args.theme in ("light", "dark") else cfg_mgr.config.theme
     set_active_appearance(cfg_mgr.config.ui_preset, cfg_mgr.config.table_density)
-    _configure_app_craft(
-        app,
-        theme=effective_theme,
-        preset=cfg_mgr.config.ui_preset,
-        density=cfg_mgr.config.table_density,
-    )
+    _configure_app_craft(app, theme=effective_theme, preset=cfg_mgr.config.ui_preset, density=cfg_mgr.config.table_density)
 
     instance_lock = _acquire_single_instance_lock(cfg_mgr.data_dir)
     if instance_lock is None:
