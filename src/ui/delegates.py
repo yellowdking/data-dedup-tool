@@ -1,16 +1,10 @@
 """Modern table/tree item delegate, full-row hover controller, and slim scrollbars.
 
-Standardized custom item-model roles (shared across all models & views):
-- ``ROLE_BADGE = Qt.ItemDataRole.UserRole + 40``
-  Tuple ``(label, tone)`` or ``(label, tone, icon_name)`` rendered as a 22px pill.
-- ``ROLE_COPY_TEXT = Qt.ItemDataRole.UserRole + 41``
-  Non-empty string triggers a right-aligned 1-click hover copy micro-button
-  (logical-column safe under qBittorrent header drag-reordering!).
-- ``ROLE_GROUP_DIVIDER = Qt.ItemDataRole.UserRole + 42``
-  Truthy bool paints a crisp 1px top divider separating adjacent duplicate groups.
-- ``ROLE_GROUP_HEADER = Qt.ItemDataRole.UserRole + 43``
-  Truthy bool or dict (e.g. ``{"expanded": True}``) paints a styled group header
-  row with expand/collapse vector chevron.
+Standardized custom item-model roles:
+- ``ROLE_BADGE`` (UserRole+40): ``(label, tone[, icon_name])`` 22px pill.
+- ``ROLE_COPY_TEXT`` (UserRole+41): hover copy micro-button text.
+- ``ROLE_GROUP_DIVIDER`` (UserRole+42): 1px top divider between groups.
+- ``ROLE_GROUP_HEADER`` (UserRole+43): bool/dict group header with chevron.
 """
 
 from __future__ import annotations
@@ -263,7 +257,10 @@ class ModernItemDelegate(QStyledItemDelegate):
         self._view: Optional[QAbstractItemView] = None
 
     def set_row_height(self, row_height: int) -> None:
-        self._row_height = max(24, int(row_height))
+        new_h = max(24, int(row_height))
+        if new_h == self._row_height:
+            return
+        self._row_height = new_h
         if self._view is not None:
             try:
                 self._view.doItemsLayout()
@@ -277,7 +274,10 @@ class ModernItemDelegate(QStyledItemDelegate):
         self._view = view
 
     def set_theme(self, theme: str) -> None:
-        self._theme = "dark" if theme == "dark" else "light"
+        norm = "dark" if theme == "dark" else "light"
+        if norm == self._theme:
+            return
+        self._theme = norm
         if self._view is not None:
             try:
                 vp = self._view.viewport()
@@ -552,7 +552,8 @@ class ModernItemDelegate(QStyledItemDelegate):
         group_hdr = index.data(ROLE_GROUP_HEADER)
         is_group_hdr = bool(group_hdr)
         is_group_div = bool(index.data(ROLE_GROUP_DIVIDER))
-        is_first_vis = self._is_first_visible_column(opt, index)
+        need_first_vis = is_group_hdr or (self._show_left_accent and is_selected)
+        is_first_vis = self._is_first_visible_column(opt, index) if need_first_vis else False
 
         painter.save()
 
@@ -596,11 +597,15 @@ class ModernItemDelegate(QStyledItemDelegate):
             return
 
         # 5. Inline hover quick-copy geometry
-        copy_text = self.get_copy_text(index)
-        is_copied = self._is_recently_copied(index)
-        want_copy_btn = bool(copy_text) and (is_hovered or is_copied)
-        btn_rect = self.copy_button_rect(rect, index) if want_copy_btn else QRect()
-        show_copy_btn = want_copy_btn and btn_rect.isValid()
+        is_copied = False
+        show_copy_btn = False
+        btn_rect = QRect()
+        if is_hovered or bool(self._copied_tokens):
+            copy_text = self.get_copy_text(index)
+            is_copied = self._is_recently_copied(index)
+            if bool(copy_text) and (is_hovered or is_copied):
+                btn_rect = self.copy_button_rect(rect, index)
+                show_copy_btn = btn_rect.isValid()
 
         # 6. Cell content (group chevron / checkbox / icon / elided text)
         content_rect = rect.adjusted(10, 0, -10, 0)
@@ -964,7 +969,7 @@ def apply_table_density(root: Optional[QWidget], density: str) -> None:
     row_h = get_table_row_height(density)
     for tv in _collect_widgets(_iter_roots(root), QTableView):
         vh = tv.verticalHeader()
-        if vh is not None:
+        if vh is not None and vh.defaultSectionSize() != row_h:
             vh.setMinimumSectionSize(max(24, row_h - 6))
             vh.setDefaultSectionSize(row_h)
         delegate = _delegate_for_view(tv)
