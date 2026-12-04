@@ -8,58 +8,25 @@ from typing import Any, Optional
 
 from PySide6.QtCore import QModelIndex, QSize, Qt
 from PySide6.QtWidgets import (
-    QButtonGroup,
-    QCheckBox,
-    QComboBox,
-    QDialog,
-    QFileDialog,
-    QFrame,
-    QHBoxLayout,
-    QLabel,
-    QLineEdit,
-    QMenu,
-    QProgressBar,
-    QPushButton,
-    QRadioButton,
-    QStackedWidget,
-    QTabWidget,
-    QVBoxLayout,
-    QWidget,
+    QButtonGroup, QCheckBox, QComboBox, QDialog, QFileDialog, QFrame, QHBoxLayout,
+    QLabel, QLineEdit, QMenu, QProgressBar, QPushButton, QRadioButton, QStackedWidget,
+    QTabWidget, QVBoxLayout, QWidget,
 )
 
-from src.core.table_data import (
-    DataTable,
-    TableDedupConfig,
-    TableDedupReport,
-    TableRowRef,
-    generate_table_id,
-)
+from src.core.table_data import DataTable, TableDedupConfig, TableDedupReport, TableRowRef, generate_table_id
 from src.core.table_engine import run_multi_table_dedup
-from src.core.table_exporter import (
-    export_dedup_report_excel,
-    export_dedup_report_word,
-    export_table_csv,
-)
+from src.core.table_exporter import export_dedup_report_excel, export_dedup_report_word, export_table_csv
 from src.ui.table_header import ColumnSpec, TableHeaderManager
 from src.ui.table_preview_model import DynamicTableModel
 from src.ui.tables_widgets import (
-    _InlineMetricBar,
-    _PerTableKeyDialog,
-    _call_with_cancel,
-    _format_row_summary,
-    _set_leading_search_icon,
+    _InlineMetricBar, _PerTableKeyDialog, _call_with_cancel, _format_row_summary, _set_leading_search_icon,
 )
 from src.ui.widgets import EmptyStateWidget, ScrollableDetailDialog
 
+
 def _col(
-    key: str,
-    label: str,
-    width: int = 120,
-    vis: bool = True,
-    mw: int = 56,
-    lock: bool = False,
-    sw: float = 0.0,
-    cat: str = "basic",
+    key: str, label: str, width: int = 120, vis: bool = True, mw: int = 56,
+    lock: bool = False, sw: float = 0.0, cat: str = "basic",
 ) -> ColumnSpec:
     return ColumnSpec(key, label, width, vis, mw, True, lock, sw, cat)
 
@@ -129,48 +96,34 @@ class TablesDedupTabMixin:
         layout.setSpacing(8)
         theme = self.ctx.config.theme
 
-        # Single compact config card (no nested borders)
         cfg_card = QFrame()
         cfg_card.setProperty("card", True)
         cfg_layout = QVBoxLayout(cfg_card)
         cfg_layout.setContentsMargins(12, 9, 12, 9)
         cfg_layout.setSpacing(7)
-
-        # Row 1: Concise mode radios + progress + cancel + primary CTA (fits <= 410px)
         row1 = QHBoxLayout()
         row1.setSpacing(8)
-
         self._dedup_mode_group = QButtonGroup(self)
         self._rb_smart_code = QRadioButton("智能编码")
         self._rb_smart_code.setChecked(True)
         self._rb_column_value = QRadioButton("按列比对")
         self._rb_whole_row = QRadioButton("整行比对")
-        self._dedup_mode_group.addButton(self._rb_smart_code, 0)
-        self._dedup_mode_group.addButton(self._rb_column_value, 1)
-        self._dedup_mode_group.addButton(self._rb_whole_row, 2)
-        self._rb_smart_code.toggled.connect(self._on_dedup_mode_changed)
-        self._rb_column_value.toggled.connect(self._on_dedup_mode_changed)
-        self._rb_whole_row.toggled.connect(self._on_dedup_mode_changed)
-        row1.addWidget(self._rb_smart_code)
-        row1.addWidget(self._rb_column_value)
-        row1.addWidget(self._rb_whole_row)
-
+        for idx_rb, rb in enumerate((self._rb_smart_code, self._rb_column_value, self._rb_whole_row)):
+            self._dedup_mode_group.addButton(rb, idx_rb)
+            rb.toggled.connect(self._on_dedup_mode_changed)
+            row1.addWidget(rb)
         row1.addStretch()
-
         self._dedup_progress = QProgressBar()
-        self._dedup_progress.setFixedWidth(48)
-        self._dedup_progress.setFixedHeight(12)
+        self._dedup_progress.setFixedSize(48, 12)
         self._dedup_progress.setTextVisible(False)
         self._dedup_progress.setVisible(False)
         row1.addWidget(self._dedup_progress)
-
         self._btn_cancel_dedup = QPushButton("取消")
         self._btn_cancel_dedup.setProperty("compact", True)
         self._btn_cancel_dedup.setProperty("variant", "danger-outline")
         self._btn_cancel_dedup.setVisible(False)
         self._btn_cancel_dedup.clicked.connect(self._cancel_dedup)
         row1.addWidget(self._btn_cancel_dedup)
-
         self._btn_run_dedup = QPushButton("开始查重")
         self._btn_run_dedup.setToolTip("执行多表查重")
         self._btn_run_dedup.setProperty("variant", "primary")
@@ -181,31 +134,25 @@ class TablesDedupTabMixin:
         row1.addWidget(self._btn_run_dedup)
         cfg_layout.addLayout(row1)
 
-        # Optional column-selector row
         self._dedup_col_row_widget = QWidget()
         col_row = QHBoxLayout(self._dedup_col_row_widget)
         col_row.setContentsMargins(0, 0, 0, 0)
         col_row.setSpacing(6)
-
         self._dedup_col_lbl = QLabel("关键列：")
         self._dedup_col_lbl.setProperty("role", "subtitle")
         col_row.addWidget(self._dedup_col_lbl)
-
         self._dedup_col_combo = QComboBox()
         self._dedup_col_combo.setMinimumWidth(100)
         self._dedup_col_combo.setMaximumWidth(185)
         col_row.addWidget(self._dedup_col_combo, 1)
-
         self._btn_dedup_per_table = QPushButton("按表指定")
         self._btn_dedup_per_table.setProperty("compact", True)
         self._btn_dedup_per_table.clicked.connect(self._open_dedup_key_dialog)
         col_row.addWidget(self._btn_dedup_per_table)
-
         self._dedup_custom_key_badge = QLabel("已自定义")
         self._dedup_custom_key_badge.setProperty("badge", "warning")
         self._dedup_custom_key_badge.setVisible(False)
         col_row.addWidget(self._dedup_custom_key_badge)
-
         self._btn_dedup_clear_keys = QPushButton("重置")
         self._btn_dedup_clear_keys.setProperty("compact", True)
         self._btn_dedup_clear_keys.setProperty("variant", "ghost")
@@ -214,45 +161,34 @@ class TablesDedupTabMixin:
         col_row.addWidget(self._btn_dedup_clear_keys)
         cfg_layout.addWidget(self._dedup_col_row_widget)
 
-        # Optional normalization row (only for 按列比对 / 整行比对)
         self._dedup_norm_row_widget = QWidget()
         norm_row = QHBoxLayout(self._dedup_norm_row_widget)
         norm_row.setContentsMargins(0, 0, 0, 0)
         norm_row.setSpacing(12)
-
         self._chk_dedup_ignore_case = QCheckBox("忽略大小写")
         self._chk_dedup_ignore_case.setChecked(True)
-        norm_row.addWidget(self._chk_dedup_ignore_case)
-
         self._chk_dedup_strip = QCheckBox("忽略空格")
         self._chk_dedup_strip.setChecked(True)
-        norm_row.addWidget(self._chk_dedup_strip)
-
         self._chk_dedup_ignore_punct = QCheckBox("忽略标点")
         self._chk_dedup_ignore_punct.setChecked(False)
-        norm_row.addWidget(self._chk_dedup_ignore_punct)
+        for chk in (self._chk_dedup_ignore_case, self._chk_dedup_strip, self._chk_dedup_ignore_punct):
+            norm_row.addWidget(chk)
         norm_row.addStretch()
         cfg_layout.addWidget(self._dedup_norm_row_widget)
 
-        # Bottom options row: scan-all (smart mode) + intra-table + participating count
         row2 = QHBoxLayout()
         row2.setSpacing(12)
-
         self._chk_dedup_scan_all = QCheckBox("扫描全部列")
         self._chk_dedup_scan_all.setChecked(True)
         self._chk_dedup_scan_all.toggled.connect(self._on_dedup_mode_changed)
         row2.addWidget(self._chk_dedup_scan_all)
-
         self._chk_dedup_intra = QCheckBox("表内自查")
         self._chk_dedup_intra.setChecked(True)
         row2.addWidget(self._chk_dedup_intra)
-
         row2.addStretch()
-
         self._dedup_scope_lbl = QLabel("已选 0 张表")
         self._dedup_scope_lbl.setProperty("role", "muted")
         row2.addWidget(self._dedup_scope_lbl)
-
         cfg_layout.addLayout(row2)
         layout.addWidget(cfg_card)
 
@@ -301,15 +237,8 @@ class TablesDedupTabMixin:
 
         layout.addLayout(action_row)
 
-        # Stacked EmptyState vs 5 Result sub-tabs (concise labels fit <= 410px without clipping)
         self._dedup_stack = QStackedWidget()
-        self._dedup_empty = EmptyStateWidget(
-            "git-compare",
-            "暂无查重结果",
-            "",
-            theme=theme,
-            parent=self,
-        )
+        self._dedup_empty = EmptyStateWidget("git-compare", "暂无查重结果", "", theme=theme, parent=self)
         self._dedup_stack.addWidget(self._dedup_empty)
 
         self._dedup_result_tabs = QTabWidget()
@@ -317,54 +246,32 @@ class TablesDedupTabMixin:
         self._dedup_result_tabs.setProperty("subtabs", True)
         self._dedup_result_tabs.tabBar().setUsesScrollButtons(True)
         self._dedup_result_tabs.tabBar().setExpanding(False)
-        self._dedup_result_tabs.tabBar().setStyleSheet(
-            "QTabBar::tab { padding: 4px 5px; margin-right: 1px; font-size: 11px; }"
-        )
 
         self._tv_dedup_cross, mgr_cross = self._make_table_view(
-            self._dedup_cross_model,
-            fixed_table_id="tables_dedup_cross",
-            fixed_columns=_DEDUP_CROSS_SPECS,
+            self._dedup_cross_model, fixed_table_id="tables_dedup_cross", fixed_columns=_DEDUP_CROSS_SPECS,
         )
         self._tv_dedup_intra, mgr_intra = self._make_table_view(
-            self._dedup_intra_model,
-            fixed_table_id="tables_dedup_intra",
-            fixed_columns=_DEDUP_INTRA_SPECS,
+            self._dedup_intra_model, fixed_table_id="tables_dedup_intra", fixed_columns=_DEDUP_INTRA_SPECS,
         )
         self._tv_dedup_inter, mgr_inter = self._make_table_view(
-            self._dedup_inter_model,
-            fixed_table_id="tables_dedup_inter",
-            fixed_columns=_DEDUP_INTER_SPECS,
+            self._dedup_inter_model, fixed_table_id="tables_dedup_inter", fixed_columns=_DEDUP_INTER_SPECS,
         )
         self._tv_dedup_unique, mgr_unique = self._make_table_view(
-            self._dedup_unique_model,
-            fixed_table_id="tables_dedup_unique",
-            fixed_columns=_DEDUP_UNIQUE_SPECS,
+            self._dedup_unique_model, fixed_table_id="tables_dedup_unique", fixed_columns=_DEDUP_UNIQUE_SPECS,
         )
         self._tv_dedup_unrec, mgr_unrec = self._make_table_view(
-            self._dedup_unrec_model,
-            fixed_table_id="tables_dedup_unrec",
-            fixed_columns=_DEDUP_UNREC_SPECS,
+            self._dedup_unrec_model, fixed_table_id="tables_dedup_unrec", fixed_columns=_DEDUP_UNREC_SPECS,
         )
 
         self._dedup_views = [
-            self._tv_dedup_cross,
-            self._tv_dedup_intra,
-            self._tv_dedup_inter,
-            self._tv_dedup_unique,
-            self._tv_dedup_unrec,
+            self._tv_dedup_cross, self._tv_dedup_intra, self._tv_dedup_inter,
+            self._tv_dedup_unique, self._tv_dedup_unrec,
         ]
         self._dedup_header_mgrs: list[Optional[TableHeaderManager]] = [
-            mgr_cross,
-            mgr_intra,
-            mgr_inter,
-            mgr_unique,
-            mgr_unrec,
+            mgr_cross, mgr_intra, mgr_inter, mgr_unique, mgr_unrec,
         ]
         for tab_idx, tv in enumerate(self._dedup_views):
-            tv.doubleClicked.connect(
-                lambda index, tidx=tab_idx: self._on_dedup_row_double_clicked(tidx, index)
-            )
+            tv.doubleClicked.connect(lambda index, tidx=tab_idx: self._on_dedup_row_double_clicked(tidx, index))
 
         self._dedup_result_tabs.addTab(self._tv_dedup_cross, "跨表(0)")
         self._dedup_result_tabs.addTab(self._tv_dedup_intra, "表内(0)")
@@ -408,12 +315,7 @@ class TablesDedupTabMixin:
             self.ctx.notify("请先在左侧勾选至少 1 张表格", "warning")
             return
         default_col = str(self._dedup_col_combo.currentData() or "")
-        dlg = _PerTableKeyDialog(
-            tables,
-            self._dedup_custom_keys,
-            parent=self,
-            default_column=default_col,
-        )
+        dlg = _PerTableKeyDialog(tables, self._dedup_custom_keys, parent=self, default_column=default_col)
         if dlg.exec() == QDialog.DialogCode.Accepted:
             if dlg.was_cleared:
                 self._dedup_custom_keys.clear()
@@ -430,23 +332,18 @@ class TablesDedupTabMixin:
         self.ctx.notify("已恢复默认查重关键列", "info")
 
     def _validate_dedup_key_columns(self, tables: list[DataTable]) -> bool:
-        """Warn if a participating table lacks the selected key column and has no custom override."""
         if self._rb_whole_row.isChecked():
             return True
         mode = "smart_code" if self._rb_smart_code.isChecked() else "column_value"
-        scan_all = self._chk_dedup_scan_all.isChecked()
-        if mode == "smart_code" and scan_all:
+        if mode == "smart_code" and self._chk_dedup_scan_all.isChecked():
             return True
 
         selected_col = str(self._dedup_col_combo.currentData() or "")
-        missing_tables: list[str] = []
-        for tbl in tables:
-            custom = [c for c in self._dedup_custom_keys.get(tbl.table_id, []) if c in tbl.headers]
-            if custom:
-                continue
-            if selected_col and selected_col not in tbl.headers:
-                missing_tables.append(tbl.name)
-
+        missing_tables = [
+            tbl.name for tbl in tables
+            if not any(c in tbl.headers for c in self._dedup_custom_keys.get(tbl.table_id, []))
+            and selected_col and selected_col not in tbl.headers
+        ]
         if not missing_tables:
             return True
 
@@ -460,30 +357,18 @@ class TablesDedupTabMixin:
         dlg = ScrollableDetailDialog(
             title="部分表格缺少所选关键列",
             summary=f"有 {len(missing_tables)} 张参与表不包含列「{selected_col}」，是否继续执行查重？",
-            detail_text="\n".join(detail_lines),
-            confirm_mode=True,
-            confirm_label="仍要继续",
-            parent=self,
+            detail_text="\n".join(detail_lines), confirm_mode=True, confirm_label="仍要继续", parent=self,
         )
         return dlg.exec() == QDialog.DialogCode.Accepted
 
-    def _build_dedup_config(
-        self,
-        tables: list[DataTable],
-        *,
-        force_intra: bool = False,
-    ) -> TableDedupConfig:
+    def _build_dedup_config(self, tables: list[DataTable], *, force_intra: bool = False) -> TableDedupConfig:
         if self._rb_whole_row.isChecked():
-            mode = "column_value"
-            scan_all = False
-            key_columns: dict[str, list[str]] = {
-                tbl.table_id: list(tbl.headers) for tbl in tables if tbl.headers
-            }
+            mode, scan_all = "column_value", False
+            key_columns = {tbl.table_id: list(tbl.headers) for tbl in tables if tbl.headers}
         else:
             mode = "smart_code" if self._rb_smart_code.isChecked() else "column_value"
             scan_all = self._chk_dedup_scan_all.isChecked()
             key_columns = {}
-
             if mode == "column_value" or not scan_all:
                 selected_col = str(self._dedup_col_combo.currentData() or "")
                 for tbl in tables:
@@ -496,8 +381,7 @@ class TablesDedupTabMixin:
                         key_columns[tbl.table_id] = [tbl.headers[0]]
 
         return TableDedupConfig(
-            mode=mode,
-            key_columns=key_columns,
+            mode=mode, key_columns=key_columns,
             ignore_case=self._chk_dedup_ignore_case.isChecked(),
             strip_whitespace=self._chk_dedup_strip.isChecked(),
             ignore_punctuation=self._chk_dedup_ignore_punct.isChecked(),
@@ -537,40 +421,27 @@ class TablesDedupTabMixin:
         self.switch_sub_tab(1)
         self._start_dedup_run([target], config, single_label=target.name)
 
-    def _start_dedup_run(
-        self,
-        tables: list[DataTable],
-        config: TableDedupConfig,
-        single_label: str = "",
-    ) -> None:
+    def _start_dedup_run(self, tables: list[DataTable], config: TableDedupConfig, single_label: str = "") -> None:
         snapshots = [t.clone(new_id=t.table_id) for t in tables]
         snapshot_sig = self._compute_tables_snapshot(tables)
         parser_engine = self.ctx.parser
         cancel_ev = threading.Event()
-
         self._dedup_gen += 1
         gen = self._dedup_gen
-
         self._dedup_progress.setVisible(True)
         self._dedup_progress.setRange(0, 0)
         self._btn_cancel_dedup.setVisible(True)
 
         def _task() -> TableDedupReport:
             return _call_with_cancel(
-                run_multi_table_dedup,
-                snapshots,
-                config,
-                parser_engine=parser_engine,
-                cancel_check=cancel_ev.is_set,
+                run_multi_table_dedup, snapshots, config, parser_engine=parser_engine, cancel_check=cancel_ev.is_set,
             )
 
         worker = self._make_worker(_task)
         worker._cancel_event = cancel_ev  # type: ignore[attr-defined]
         self._dedup_worker = worker
         worker.succeeded.connect(
-            lambda report, g=gen, sig=snapshot_sig, lbl=single_label: self._on_dedup_finished(
-                g, sig, lbl, report
-            )
+            lambda report, g=gen, sig=snapshot_sig, lbl=single_label: self._on_dedup_finished(g, sig, lbl, report)
         )
         worker.failed.connect(lambda detail, g=gen: self._on_dedup_failed(g, detail))
         if hasattr(worker, "cancelled"):
@@ -595,29 +466,19 @@ class TablesDedupTabMixin:
         self._sync_controls_state()
         self.ctx.notify("已取消查重", "info")
 
-    def _on_dedup_finished(
-        self,
-        gen: int,
-        snapshot_sig: Any,
-        single_label: str,
-        report: TableDedupReport,
-    ) -> None:
+    def _on_dedup_finished(self, gen: int, snapshot_sig: Any, single_label: str, report: TableDedupReport) -> None:
         if gen != self._dedup_gen:
             return
         self._dedup_progress.setVisible(False)
         self._btn_cancel_dedup.setVisible(False)
         self.load_dedup_report(report, snapshot=snapshot_sig)
         self._sync_controls_state()
-        if single_label:
-            self.ctx.notify(
-                f"「{single_label}」单表查重完成：表内重复 {len(report.intra_table_groups)} 组，唯一键 {report.unique_key_count:,} 个",
-                "success",
-            )
-        else:
-            self.ctx.notify(
-                f"多表查重完成：跨表重复 {len(report.cross_table_groups)} 组，表内重复 {len(report.intra_table_groups)} 组",
-                "success",
-            )
+        msg = (
+            f"「{single_label}」单表查重完成：表内重复 {len(report.intra_table_groups)} 组，唯一键 {report.unique_key_count:,} 个"
+            if single_label else
+            f"多表查重完成：跨表重复 {len(report.cross_table_groups)} 组，表内重复 {len(report.intra_table_groups)} 组"
+        )
+        self.ctx.notify(msg, "success")
 
     def _on_dedup_failed(self, gen: int, detail: str) -> None:
         if gen != self._dedup_gen:
@@ -625,115 +486,84 @@ class TablesDedupTabMixin:
         self._dedup_progress.setVisible(False)
         self._btn_cancel_dedup.setVisible(False)
         self._sync_controls_state()
-        if "InterruptedError" in detail or detail.strip().startswith("操作已取消"):
-            return
-        ScrollableDetailDialog("多表查重出错", "执行多表查重时发生错误：", detail, parent=self).exec()
+        if "InterruptedError" not in detail and not detail.strip().startswith("操作已取消"):
+            ScrollableDetailDialog("多表查重出错", "执行多表查重时发生错误：", detail, parent=self).exec()
 
     def _on_dedup_cancelled(self, gen: int) -> None:
-        if gen != self._dedup_gen:
-            return
-        self._dedup_progress.setVisible(False)
-        self._btn_cancel_dedup.setVisible(False)
-        self._sync_controls_state()
+        if gen == self._dedup_gen:
+            self._dedup_progress.setVisible(False)
+            self._btn_cancel_dedup.setVisible(False)
+            self._sync_controls_state()
 
-    def load_dedup_report(
-        self,
-        report: TableDedupReport,
-        snapshot: Optional[Any] = None,
-    ) -> None:
-        """Populate inline metric bar and lazily bind all 5 result sub-tabs from a TableDedupReport."""
+    def load_dedup_report(self, report: TableDedupReport, snapshot: Optional[Any] = None) -> None:
         self._last_dedup_report = report
         self._last_dedup_snapshot = snapshot
         self._dedup_tab_populated.clear()
         self._dedup_tab_refs.clear()
         self._clear_dedup_fixed_models()
-
         self._dedup_metric_bar.set_values(
-            tables=len(report.table_names),
-            rows=report.total_rows,
-            unique=report.unique_key_count,
-            cross=len(report.cross_table_groups),
-            intra=len(report.intra_table_groups),
+            tables=len(report.table_names), rows=report.total_rows, unique=report.unique_key_count,
+            cross=len(report.cross_table_groups), intra=len(report.intra_table_groups),
             inter=len(report.intersection_keys),
         )
-
-        cross_row_count = sum(len(g.rows) for g in report.cross_table_groups)
-        intra_row_count = sum(len(g.rows) for g in report.intra_table_groups)
-        uniq_row_count = sum(len(refs) for refs in report.unique_by_table.values())
-        unrec_row_count = len(report.unrecognized_rows)
-
-        # Concise labels keep 5 sub-tabs readable within <= 410px without '< >' overflow
-        self._dedup_result_tabs.setTabText(0, f"跨表({len(report.cross_table_groups)})")
-        self._dedup_result_tabs.setTabToolTip(0, f"跨表重复：{len(report.cross_table_groups)} 组 / {cross_row_count} 行")
-        self._dedup_result_tabs.setTabText(1, f"表内({len(report.intra_table_groups)})")
-        self._dedup_result_tabs.setTabToolTip(1, f"表内重复：{len(report.intra_table_groups)} 组 / {intra_row_count} 行")
-        self._dedup_result_tabs.setTabText(2, f"交集({len(report.intersection_keys)})")
-        self._dedup_result_tabs.setTabToolTip(2, f"全表共有交集：{len(report.intersection_keys)} 个键")
-        self._dedup_result_tabs.setTabText(3, f"唯一({uniq_row_count})")
-        self._dedup_result_tabs.setTabToolTip(3, f"各表独有差集：{uniq_row_count} 行")
-        self._dedup_result_tabs.setTabText(4, f"未识别({unrec_row_count})")
-        self._dedup_result_tabs.setTabToolTip(4, f"未识别行：{unrec_row_count} 行")
-
-        target_tab = 0
-        if cross_row_count > 0:
-            target_tab = 0
-        elif intra_row_count > 0:
-            target_tab = 1
-
-        self._dedup_result_tabs.blockSignals(True)
-        self._dedup_result_tabs.setCurrentIndex(target_tab)
-        self._dedup_result_tabs.blockSignals(False)
-
+        cross_n = sum(len(g.rows) for g in report.cross_table_groups)
+        intra_n = sum(len(g.rows) for g in report.intra_table_groups)
+        uniq_n = sum(len(refs) for refs in report.unique_by_table.values())
+        unrec_n = len(report.unrecognized_rows)
+        rt = self._dedup_result_tabs
+        for idx, txt, tip in (
+            (0, f"跨表({len(report.cross_table_groups)})", f"跨表重复：{len(report.cross_table_groups)} 组 / {cross_n} 行"),
+            (1, f"表内({len(report.intra_table_groups)})", f"表内重复：{len(report.intra_table_groups)} 组 / {intra_n} 行"),
+            (2, f"交集({len(report.intersection_keys)})", f"全表共有交集：{len(report.intersection_keys)} 个键"),
+            (3, f"唯一({uniq_n})", f"各表独有差集：{uniq_n} 行"),
+            (4, f"未识别({unrec_n})", f"未识别行：{unrec_n} 行"),
+        ):
+            rt.setTabText(idx, txt)
+            rt.setTabToolTip(idx, tip)
+        target_tab = 0 if cross_n > 0 else (1 if intra_n > 0 else 0)
+        rt.blockSignals(True)
+        rt.setCurrentIndex(target_tab)
+        rt.blockSignals(False)
         self._dedup_stack.setCurrentIndex(1)
         self._ensure_dedup_subtab_populated(target_tab)
         self._apply_dedup_filter()
         self._sync_controls_state()
 
     def _ensure_dedup_subtab_populated(self, tab_idx: int) -> None:
-        """Lazily build the DynamicTableModel rows for the requested dedup result sub-tab."""
         if tab_idx in self._dedup_tab_populated or self._last_dedup_report is None:
             return
         report = self._last_dedup_report
         refs_out: list[TableRowRef] = []
-
         if tab_idx == 0:
-            headers = [s.label for s in _DEDUP_CROSS_SPECS]
-            rows: list[list[str]] = []
-            tints: dict[int, str] = {}
+            rows, tints = [], {}
             for g_idx, grp in enumerate(report.cross_table_groups):
                 tone = "cross_dup" if g_idx % 2 == 0 else "info"
                 for ref in grp.rows:
                     tints[len(rows)] = tone
                     rows.append([
-                        grp.key_value, str(grp.table_count), str(grp.total_rows),
-                        ref.table_name, str(ref.row_index), ref.tags or "-", ref.part or "-",
-                        _format_row_summary(ref),
+                        grp.key_value, str(grp.table_count), str(grp.total_rows), ref.table_name,
+                        str(ref.row_index), ref.tags or "-", ref.part or "-", _format_row_summary(ref),
                     ])
                     refs_out.append(ref)
             self._dedup_cross_model.set_data(
-                headers, rows, row_tints=tints, highlight_columns={0}, mono_columns={0},
-                copy_columns={0}, center_columns={1, 2, 4, 6}, reset_filter=True,
+                [s.label for s in _DEDUP_CROSS_SPECS], rows, row_tints=tints, highlight_columns={0},
+                mono_columns={0}, copy_columns={0}, center_columns={1, 2, 4, 6}, reset_filter=True,
             )
-
         elif tab_idx == 1:
-            headers = [s.label for s in _DEDUP_INTRA_SPECS]
             rows, tints = [], {}
             for grp in report.intra_table_groups:
                 for ref in grp.rows:
                     tints[len(rows)] = "intra_dup"
                     rows.append([
-                        grp.key_value, ref.table_name, str(grp.total_rows),
-                        str(ref.row_index), ref.tags or "-", ref.part or "-",
-                        _format_row_summary(ref),
+                        grp.key_value, ref.table_name, str(grp.total_rows), str(ref.row_index),
+                        ref.tags or "-", ref.part or "-", _format_row_summary(ref),
                     ])
                     refs_out.append(ref)
             self._dedup_intra_model.set_data(
-                headers, rows, row_tints=tints, highlight_columns={0}, mono_columns={0},
-                copy_columns={0}, center_columns={2, 3, 5}, reset_filter=True,
+                [s.label for s in _DEDUP_INTRA_SPECS], rows, row_tints=tints, highlight_columns={0},
+                mono_columns={0}, copy_columns={0}, center_columns={2, 3, 5}, reset_filter=True,
             )
-
         elif tab_idx == 2:
-            headers = [s.label for s in _DEDUP_INTER_SPECS]
             rows, tints = [], {}
             for ref in report.intersection_rows:
                 tints[len(rows)] = "intersection"
@@ -743,12 +573,10 @@ class TablesDedupTabMixin:
                 ])
                 refs_out.append(ref)
             self._dedup_inter_model.set_data(
-                headers, rows, row_tints=tints, highlight_columns={0}, mono_columns={0},
-                copy_columns={0}, center_columns={2, 4}, reset_filter=True,
+                [s.label for s in _DEDUP_INTER_SPECS], rows, row_tints=tints, highlight_columns={0},
+                mono_columns={0}, copy_columns={0}, center_columns={2, 4}, reset_filter=True,
             )
-
         elif tab_idx == 3:
-            headers = [s.label for s in _DEDUP_UNIQUE_SPECS]
             rows = []
             for _tid, refs in report.unique_by_table.items():
                 for ref in refs:
@@ -758,22 +586,20 @@ class TablesDedupTabMixin:
                     ])
                     refs_out.append(ref)
             self._dedup_unique_model.set_data(
-                headers, rows, highlight_columns={1}, mono_columns={1},
-                copy_columns={1}, center_columns={2, 4}, reset_filter=True,
+                [s.label for s in _DEDUP_UNIQUE_SPECS], rows, highlight_columns={1},
+                mono_columns={1}, copy_columns={1}, center_columns={2, 4}, reset_filter=True,
             )
-
         elif tab_idx == 4:
-            headers = [s.label for s in _DEDUP_UNREC_SPECS]
             rows = []
             for ref in report.unrecognized_rows:
                 rows.append([ref.table_name, str(ref.row_index), _format_row_summary(ref, max_chars=240)])
                 refs_out.append(ref)
-            self._dedup_unrec_model.set_data(headers, rows, center_columns={1}, reset_filter=True)
-
+            self._dedup_unrec_model.set_data(
+                [s.label for s in _DEDUP_UNREC_SPECS], rows, center_columns={1}, reset_filter=True,
+            )
         mgr = self._dedup_header_mgrs[tab_idx] if 0 <= tab_idx < len(self._dedup_header_mgrs) else None
         if mgr is not None:
             mgr.reapply_sort()
-
         self._dedup_tab_refs[tab_idx] = refs_out
         self._dedup_tab_populated.add(tab_idx)
 
@@ -843,53 +669,42 @@ class TablesDedupTabMixin:
         if not self._last_dedup_report:
             return
         save_path, _ = QFileDialog.getSaveFileName(
-            self,
-            "导出完整多 Sheet Excel 查重报告",
-            str(self._default_export_dir() / "多表查重完整报告.xlsx"),
-            "Excel 工作簿 (*.xlsx)",
+            self, "导出完整多 Sheet Excel 查重报告",
+            str(self._default_export_dir() / "多表查重完整报告.xlsx"), "Excel 工作簿 (*.xlsx)",
         )
         if not save_path:
             return
         self._remember_export_dir(save_path)
-
         report_ref = self._last_dedup_report
         merged_tbl: Optional[DataTable] = None
         if (
             self._last_merge_result is not None
             and self._last_merge_snapshot is not None
-            and self._last_dedup_snapshot is not None
-            and self._last_merge_snapshot == self._last_dedup_snapshot
+            and self._last_dedup_snapshot == self._last_merge_snapshot
         ):
             merged_tbl = self._last_merge_result.merged_table.clone(
                 new_id=self._last_merge_result.merged_table.table_id
             )
-
         self._start_export_worker(
             lambda cc=None: _call_with_cancel(
                 export_dedup_report_excel, report_ref, save_path, merged_table=merged_tbl, cancel_check=cc
             ),
-            success_msg=f"已导出多 Sheet Excel 查重报告：{Path(save_path).name}",
-            error_title="导出报告失败",
+            success_msg=f"已导出多 Sheet Excel 查重报告：{Path(save_path).name}", error_title="导出报告失败",
         )
 
     def _export_dedup_word(self) -> None:
         if not self._last_dedup_report:
             return
         save_path, _ = QFileDialog.getSaveFileName(
-            self,
-            "导出 Word 查重报告",
-            str(self._default_export_dir() / "多表查重报告.docx"),
-            "Word 文档 (*.docx)",
+            self, "导出 Word 查重报告", str(self._default_export_dir() / "多表查重报告.docx"), "Word 文档 (*.docx)",
         )
         if not save_path:
             return
         self._remember_export_dir(save_path)
-
         report_ref = self._last_dedup_report
         self._start_export_worker(
             lambda cc=None: _call_with_cancel(export_dedup_report_word, report_ref, save_path, cancel_check=cc),
-            success_msg=f"已导出 Word 查重报告：{Path(save_path).name}",
-            error_title="导出 Word 报告失败",
+            success_msg=f"已导出 Word 查重报告：{Path(save_path).name}", error_title="导出 Word 报告失败",
         )
 
     def _export_dedup_current_csv(self) -> None:
@@ -900,24 +715,16 @@ class TablesDedupTabMixin:
             self.ctx.notify("当前查重视图暂无数据可导出", "warning")
             return
         save_path, _ = QFileDialog.getSaveFileName(
-            self,
-            "导出当前查重视图为 CSV",
-            str(self._default_export_dir() / f"{tab_name}.csv"),
-            "CSV 表格 (*.csv)",
+            self, "导出当前查重视图为 CSV", str(self._default_export_dir() / f"{tab_name}.csv"), "CSV 表格 (*.csv)",
         )
         if not save_path:
             return
         self._remember_export_dir(save_path)
-
         view_table = DataTable(
-            table_id=generate_table_id(),
-            name=tab_name,
-            headers=model.headers(),
-            rows=model.visible_rows(),
-            source_type="merged",
+            table_id=generate_table_id(), name=tab_name, headers=model.headers(),
+            rows=model.visible_rows(), source_type="merged",
         )
         self._start_export_worker(
             lambda cc=None: _call_with_cancel(export_table_csv, view_table, save_path, cancel_check=cc),
-            success_msg=f"已导出当前视图 CSV：{Path(save_path).name}",
-            error_title="导出 CSV 失败",
+            success_msg=f"已导出当前视图 CSV：{Path(save_path).name}", error_title="导出 CSV 失败",
         )
